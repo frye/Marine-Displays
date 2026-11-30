@@ -1,0 +1,202 @@
+import argparse
+import asyncio
+import struct
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from aiohttp.test_utils import TestClient, TestServer
+
+import images
+import server
+
+
+def image():
+    data = bytearray(b"\xff" * 0x120000)
+    data[0] = 0xe9
+    struct.pack_into("<H", data, 12, 9)
+    data[0x100000] = 0xe9
+    for index, (name, kind, subtype, offset, size) in enumerate((
+        ("nvs", 1, 2, 0x9000, 0x20000),
+        ("app0", 0, 0x10, 0x100000, 0x640000),
+        ("spiffs", 1, 0x82, 0xd80000, 0x25e000),
+    )):
+        struct.pack_into("<HBBII16sI", data, 0x8000 + 32 * index, 0x50aa, kind, subtype,
+                         offset, size, name.encode(), 0)
+    return bytes(data)
+
+
+class ImageTests(unittest.TestCase):
+    def test_seed_only_changes_data_not_application_or_input(self):
+        original = image()
+        prepared, _ = images.prepare_flash(original)
+        self.assertEqual(prepared[:0x9000], original[:0x9000])
+        self.assertEqual(prepared[0x100000:len(original)], original[0x100000:])
+        self.assertEqual(len(prepared), images.FLASH_SIZE)
+        self.assertIn(b"n2kgw", prepared[0x9000:0x29000])
+        self.assertEqual(original, image())
+
+    def test_update_preserves_settings_and_files_but_reset_is_explicit(self):
+        original = image()
+        saved, _ = images.prepare_flash(original)
+        saved = bytearray(saved)
+        saved[0x29000 - 1] = 17
+        saved[0xd80000] = 42
+        changed = bytearray(original)
+        changed[0x100001] = 42
+        updated, _ = images.prepare_flash(changed, saved)
+        self.assertEqual(updated[0x100001], 42)
+        self.assertEqual(updated[0x29000 - 1], 17)
+        self.assertEqual(updated[0xd80000], 42)
+        reset, _ = images.prepare_flash(original, saved, reset=True)
+        self.assertNotEqual(reset[0x29000 - 1], 17)
+
+    def test_rejects_ota_oversize_and_changed_layout(self):
+        with self.assertRaises(ValueError):
+            images.prepare_flash(b"\xe9" + bytes(500))
+        with self.assertRaises(ValueError):
+            images.prepare_flash(bytes(images.FLASH_SIZE + 1))
+        saved, _ = images.prepare_flash(image())
+        changed = bytearray(image())
+        struct.pack_into("<I", changed, 0x8000 + 8, 0x21000)
+        with self.assertRaisesRegex(ValueError, "layout changed"):
+            images.prepare_flash(changed, saved)
+
+    def test_rejects_wrong_chip_and_unusable_nvs(self):
+        wrong_chip = bytearray(image())
+        struct.pack_into("<H", wrong_chip, 12, 0)
+        with self.assertRaisesRegex(ValueError, "ESP32-S3"):
+            images.prepare_flash(wrong_chip)
+        invalid_nvs = bytearray(image())
+        struct.pack_into("<I", invalid_nvs, 0x8000 + 8, 0x1101)
+        with self.assertRaisesRegex(ValueError, "NVS"):
+            images.prepare_flash(invalid_nvs)
+
+    def test_sd_image_has_valid_fat_volume(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "sd.img"
+            images.create_sd(path)
+            data = path.read_bytes()
+            self.assertEqual(data[510:512], b"\x55\xaa")
+            self.assertEqual(data[54:62], b"FAT16   ")
+
+
+class NetworkTests(unittest.IsolatedAsyncioTestCase):
+    async def test_host_input_waits_for_credit_and_rejects_unbounded_nat_input(self):
+        bridge = server.Bridge(argparse.Namespace())
+        reader = asyncio.StreamReader()
+        reader.feed_data(b"abcdefgh")
+        reader.feed_eof()
+        bridge.credits[1] = 4
+        messages = []
+        async def send(message):
+            messages.append(message)
+        bridge.send = send
+        task = asyncio.create_task(bridge.copy_from_host(1, reader))
+        await asyncio.sleep(.01)
+        self.assertEqual(bytes(messages[0]["data"]), b"abcd")
+        self.assertEqual(len(messages), 1)
+        async with bridge.credit_changed:
+            bridge.credits[1] = 4
+            bridge.credit_changed.notify_all()
+        with patch.object(server, "MAX_TCP_INPUT", 6):
+            with self.assertRaisesRegex(ConnectionError, "safety limit"):
+                await asyncio.wait_for(task, 2)
+
+    async def test_firmware_http_forward_round_trip_and_half_close(self):
+        bridge = server.Bridge(argparse.Namespace(port=18745))
+        app = server.web.Application()
+        app.router.add_get("/bridge", bridge.websocket)
+        endpoint = await asyncio.start_server(bridge.guest_connection, "127.0.0.1", 0)
+        try:
+            async with TestClient(TestServer(app)) as client:
+                async with client.ws_connect("/bridge", headers={"Origin": "http://127.0.0.1:18745"}) as ws:
+                    reader, writer = await asyncio.open_connection("127.0.0.1", endpoint.sockets[0].getsockname()[1])
+                    accepted = await asyncio.wait_for(ws.receive_json(), 2)
+                    flow = accepted["id"]
+                    self.assertEqual(accepted["port"], 80)
+                    self.assertIn(flow, bridge.flows)
+                    writer.write(b"GET /n2k-stats HTTP/1.0\r\n\r\n")
+                    await writer.drain()
+                    request = await asyncio.wait_for(ws.receive_json(), 2)
+                    self.assertEqual(bytes(request["data"]), b"GET /n2k-stats HTTP/1.0\r\n\r\n")
+                    writer.write_eof()
+                    fin = await asyncio.wait_for(ws.receive_json(), 2)
+                    self.assertEqual(fin, {"type": "close", "id": flow, "abort": False})
+                    self.assertIn(flow, bridge.flows)
+                    reply = b"HTTP/1.0 200 OK\r\n\r\n1500"
+                    await ws.send_json({"type": "data", "id": flow, "data": list(reply)})
+                    await ws.send_json({"type": "close", "id": flow, "abort": False})
+                    self.assertEqual(await asyncio.wait_for(reader.read(), 2), reply)
+                    self.assertEqual(bridge.stats["fromFirmware"], len(reply))
+                    writer.close()
+                    await writer.wait_closed()
+        finally:
+            endpoint.close()
+            await endpoint.wait_closed()
+
+    async def test_gateway_bridge_moves_real_tcp_bytes_and_rejects_other_targets(self):
+        received = []
+
+        async def gateway(reader, writer):
+            writer.write(b"gateway-data")
+            await writer.drain()
+            received.append(await reader.read(20))
+            writer.close()
+
+        endpoint = await asyncio.start_server(gateway, "127.0.0.1", 0)
+        port = endpoint.sockets[0].getsockname()[1]
+        bridge = server.Bridge(argparse.Namespace(gateway_host="127.0.0.1", gateway_port=port))
+        messages = asyncio.Queue()
+
+        async def send(data):
+            await messages.put(data)
+        bridge.send = send
+        task = asyncio.create_task(bridge.connect({"id": 7, "ip": "192.168.4.1", "port": 10110}))
+        opened = await asyncio.wait_for(messages.get(), 2)
+        self.assertTrue(opened["ok"])
+        message = await asyncio.wait_for(messages.get(), 2)
+        self.assertEqual(bytes(message["data"]), b"gateway-data")
+        bridge.flows[7].write(b"firmware-data")
+        await bridge.flows[7].drain()
+        await asyncio.wait_for(task, 2)
+        self.assertEqual(received, [b"firmware-data"])
+        await bridge.connect({"id": 8, "ip": "8.8.8.8", "port": 80})
+        await messages.get()  # TCP FIN for the completed first flow.
+        self.assertFalse((await messages.get())["ok"])
+        endpoint.close()
+        await endpoint.wait_closed()
+
+    async def test_udp_preserves_boundaries_and_source_endpoint(self):
+        bridge = server.Bridge(argparse.Namespace(guest_udp_port=10110))
+        bridge.ws = argparse.Namespace(closed=False)
+        messages = []
+
+        async def send(data):
+            messages.append(data)
+        bridge.send = send
+        receiver = server.UdpInput(bridge)
+        receiver.datagram_received(b"one", ("192.168.1.2", 1234))
+        receiver.datagram_received(b"two", ("192.168.1.3", 5678))
+        with self.assertLogs("marine-simulator", level="WARNING"):
+            receiver.datagram_received(bytes(1473), ("127.0.0.1", 1))
+        receiver.pending = 32
+        with self.assertLogs("marine-simulator", level="WARNING"):
+            receiver.datagram_received(b"overflow", ("127.0.0.1", 1))
+        await asyncio.gather(*tuple(bridge.tasks))
+        self.assertEqual([bytes(m["data"]) for m in messages], [b"one", b"two"])
+        self.assertEqual([(m["ip"], m["sourcePort"]) for m in messages],
+                         [("192.168.1.2", 1234), ("192.168.1.3", 5678)])
+
+    async def test_origin_guard_rejects_foreign_websocket(self):
+        bridge = server.Bridge(argparse.Namespace(port=18745))
+        app = server.web.Application()
+        app.router.add_get("/bridge", bridge.websocket)
+        async with TestClient(TestServer(app)) as client:
+            response = await client.get("/bridge", headers={"Origin": "https://unrelated.example"})
+            self.assertEqual(response.status, 403)
+
+
+if __name__ == "__main__":
+    unittest.main()

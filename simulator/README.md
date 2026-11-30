@@ -1,0 +1,79 @@
+# Marine display simulator
+
+Runs the **normal ESP32-S3-Touch-LCD-4 NMEA firmware** in a browser, including the Copilot browser canvas. This is ESP32 instruction emulation, not a rewritten dashboard. Display pixels come from the firmware's RGB DMA buffers; pointer input goes through a virtual GT911.
+
+The local Python process bridges TCP and unsolicited UDP to the emulated WiFi network. There is no CAN adapter or physical bus connection.
+
+## Start on Windows
+
+Use Python 3.11 or newer and the repository's normal PlatformIO toolchain. From the repository root in PowerShell:
+
+```powershell
+python -m venv .\simulator\.venv
+.\simulator\.venv\Scripts\python.exe -m pip install -r .\simulator\requirements.txt
+.\simulator\.venv\Scripts\python.exe .\simulator\prepare.py
+python -m platformio run --project-dir .\ESP32-S3_Square_Display-NMEA --environment waveshare_square
+python .\tools\merge_firmware.py .\ESP32-S3_Square_Display-NMEA waveshare_square .\simulator\.state\firmware.bin
+.\simulator\.venv\Scripts\python.exe .\simulator\server.py --firmware .\simulator\.state\firmware.bin
+```
+
+Open **http://127.0.0.1:18745/** in the Copilot browser canvas or a Chromium browser. Keep the server running; Ctrl+C stops it. Later starts can omit `--firmware` to resume saved flash and SD state.
+
+`prepare.py` downloads ESP-EMU 1.3.0 and verifies its pinned SHA-256 before extracting the runtime into the ignored `.runtime` folder. Firmware is never uploaded to Espressif or another service.
+
+## Receive NMEA data
+
+For a real TCP gateway, start the simulator with:
+
+```powershell
+.\simulator\.venv\Scripts\python.exe .\simulator\server.py --gateway-host 192.168.1.50 --gateway-port 1456
+```
+
+Open **Firmware settings**, then **Network Setup**. Keep the synthetic WiFi credentials and select **WiFi gateway**. For TCP, enter **192.168.4.1**, port **10110**; the bridge maps that endpoint to the gateway specified on the command line. Select the sender's format: YD RAW, Actisense NGT binary or SeaSmart. Save and reboot using the firmware's own controls.
+
+For UDP, select UDP in the firmware and port **10110**. Send datagrams to the host's UDP port **10110**. The host UDP listener defaults to loopback; receiving from another computer requires explicit binding:
+
+```powershell
+.\simulator\.venv\Scripts\python.exe .\simulator\server.py --udp-bind 192.168.1.20
+```
+
+Use this computer's LAN interface address, and permit inbound UDP 10110 in Windows Firewall only on the intended private network. Management and firmware HTTP remain loopback-only. `--udp-port` changes the host port; `--guest-udp-port` changes the destination firmware port. Datagrams over 1472 bytes and full queues are rejected with a logged warning.
+
+Only the configured TCP gateway endpoint is forwarded. Internet access, multicast discovery, OTA downloads and arbitrary outbound UDP are not provided. The normal firmware web server is forwarded to **http://127.0.0.1:18746/**.
+
+For a repeatable local source, run this in another terminal:
+
+```powershell
+.\simulator\.venv\Scripts\python.exe .\simulator\fixtures.py --format ydraw --transport tcp
+```
+
+The fixture sends engine instance 0 at **1500 RPM**. The other format options are `actisense` and `seasmart`; use `--transport udp` for datagrams. Match the format and transport in firmware settings. Configure a Number screen to show engine RPM.
+
+## Firmware changes, touch and storage
+
+Rebuild and merge firmware normally, pause the simulator, then use **Import firmware and restart**. The input file is unchanged. The simulator copies it into 16 MiB flash and changes only its data partitions: first boot seeds synthetic WiFi credentials and network-only NMEA settings. Subsequent imports retain NVS and SPIFFS when the partition layout matches.
+
+Drag on the display to use the firmware's swipe navigation. **Reset** reboots the emulated chip without erasing flash or SD. **Pause** saves state; **Resume** continues.
+
+Flash and SD autosave every three wall-clock seconds while running. Use **Pause** and wait for confirmation before exporting or stopping the server. Export links download the last saved state. To restore a previous flash export, select it in the firmware file picker and use **Restore selected 16 MiB flash snapshot**; unlike a firmware update, this replaces settings too.
+
+A blank formatted 16 MiB FAT16 SD card is created on first start. Import a FAT card image up to 16 MiB containing an `/assets` directory, or upload assets through the firmware's existing web page. The SD import replaces the entire simulated card; export it first if needed. Settings and SD images live in the ignored `.state` directory.
+
+To clear NVS settings deliberately, check **Explicitly reset NVS settings** when importing, or start with `--firmware PATH --reset`. The SD card, including screen configurations stored there by the firmware, is not erased. Use `--board 4` for a V4 board profile; changing profiles requires resetting NVS so the cached board version matches.
+
+## Limits and checks
+
+The RTC follows host UTC; IMU values are synthetic, not a calibrated motion model. Board models implement the registers used by this firmware, not every feature of each chip. The LCD renderer supports this project's normal 480x480 RGB565 PSRAM DMA configuration. Emulator faults and state-save failures stop execution rather than silently switching to fake readings or a UI mock.
+
+Instruction emulation is slower than hardware. The first boot, firmware web pages and large asset operations may take longer. HTTP requests and UDP packets arriving before guest WiFi initialization are rejected with a warning; retry HTTP after boot. Radio behavior, display electrical timing, power use and real sensor behavior still need a board. This is a development tool, not a navigation instrument.
+
+Feed network data at its normal live rate, not as an unthrottled file replay. Byte credits limit queued host-to-browser data to 256 KiB per TCP flow; UDP is limited to 32 queued packets. ESP-EMU's raw NAT API buffers bytes until the firmware reads them without exposing consumption credits, so each TCP flow is reset after 16 MiB of input to bound its worst-case memory use. This is reported explicitly; the firmware gateway reconnects automatically. There are at most 16 TCP flows. Firmware HTTP uploads also have this per-connection limit.
+
+Run the focused checks from the repository root:
+
+```powershell
+.\simulator\.venv\Scripts\python.exe -m unittest discover -s .\simulator -p "test_*.py" -v
+node --test .\simulator\test_board.mjs
+```
+
+Runtime API references: [ESP-EMU browser/network APIs](https://github.com/espressif/esp-emulator/blob/v1.3.0/docs/guides/BROWSER.md), [virtual peripheral protocol](https://github.com/espressif/esp-emulator/blob/v1.3.0/proto/esp_cosim.proto), [supported hardware](https://github.com/espressif/esp-emulator/blob/v1.3.0/docs/guides/FEATURES.md). Dependencies retain their own licenses; see [third-party notices](../THIRD-PARTY-NOTICES.md).
