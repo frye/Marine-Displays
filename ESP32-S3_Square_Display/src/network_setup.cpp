@@ -1517,7 +1517,7 @@ void handle_gauges_screen() {
     // ── Anchor Alarm config ───────────────────────────────────────────────
     html += "<div id='anchorconfig_" + String(s) + "' style='display:" + String(screen_configs[s].display_type == 9 ? "block" : "none") + ";'>";
     html += "<h4>Anchor Alarm Settings</h4>";
-    html += "<p style='color:#aaa;'>Use <b>Drop Here</b> to drop the anchor at the current GPS position. Use [&minus;]/[+] to adjust the alarm radius (10&ndash;95&nbsp;m). Use the <b>&uarr;&darr;&larr;&rarr;</b> d-pad buttons to nudge the anchor position. Arm/disarm the buzzer with the ALARM button.</p>";
+    html += "<p style='color:#aaa;'>Use <b>Drop Here</b> to drop the anchor at the current GPS position. Once dropped, the button changes to <b>Weigh anchor</b>: tap it to remove the anchor and disable its alarm, keeping the configured radius. Use [&minus;]/[+] to adjust the alarm radius (10&ndash;95&nbsp;m). Use the <b>&uarr;&darr;&larr;&rarr;</b> d-pad buttons to nudge the anchor position. Arm/disarm the buzzer with the ALARM button.</p>";
     html += "<p style='color:#aaa;'><b>Signal K paths used:</b><br>"
             "&bull; <code>navigation.position</code> &mdash; GPS lat/lon<br>"
             "&bull; <code>navigation.courseOverGroundTrue</code> &mdash; COG (radians)<br>"
