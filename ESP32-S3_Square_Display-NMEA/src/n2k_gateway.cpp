@@ -71,18 +71,20 @@ void n2k_gw_load(N2kGwSettings& s) {
     if (s.format > N2KGW_FMT_SEASMART) s.format = N2KGW_FMT_YDRAW;
 }
 
-void n2k_gw_save(const N2kGwSettings& s) {
+bool n2k_gw_save(const N2kGwSettings& s) {
     Preferences p;
     if (!p.begin(PREFS_NS, false)) {
         Serial.println("[N2K-WiFi] ERROR: could not open settings");
-        return;
+        return false;
     }
-    p.putBool("use_wifi", s.use_wifi);
-    p.putUChar("fmt", s.format);
-    p.putBool("udp", s.udp);
-    p.putString("host", s.host);
-    p.putUShort("port", s.port);
+    bool ok = p.putBool("use_wifi", s.use_wifi) == 1 &&
+              p.putUChar("fmt", s.format) == 1 &&
+              p.putBool("udp", s.udp) == 1 &&
+              p.putString("host", s.host) == s.host.length() &&
+              p.putUShort("port", s.port) == 2;
     p.end();
+    if (!ok) Serial.println("[N2K-WiFi] ERROR: could not save settings");
+    return ok;
 }
 
 const N2kGwSettings& n2k_gw_settings() {

@@ -1,5 +1,6 @@
 #include "psram_alloc.h"
 #include "ais_display.h"
+#include <nmea0183_network.h>
 #include "ui.h"
 #include "screen_config_c_api.h"
 #include "unit_convert.h"
@@ -39,6 +40,7 @@ typedef struct {
     char  name[21];
     char  mmsi[12];
     bool  valid;
+    uint32_t stream_seen; // Only NMEA0183 positions expire through this timestamp.
 } AisTarget;
 
 static AisTarget* g_ais_targets = psram_array<AisTarget>(AIS_MAX_TARGETS);  // PSRAM, see psram_alloc.h
@@ -303,7 +305,8 @@ void ais_display_update(int n, float own_lat, float own_lon,
     int visible_count = 0;
     if (g_ais_mutex && xSemaphoreTake(g_ais_mutex, pdMS_TO_TICKS(20))) {
         for (int t = 0; t < g_ais_target_count && t < AIS_MAX_TARGETS; t++) {
-            if (!g_ais_targets[t].valid) continue;
+            if (!g_ais_targets[t].valid || !isfinite(g_ais_targets[t].lat) || !isfinite(g_ais_targets[t].lon)) continue;
+            if (g_ais_targets[t].stream_seen && millis() - g_ais_targets[t].stream_seen > 120000) continue;
             if (isnan(own_lat) || isnan(own_lon)) continue;
 
             float dist_m = haversine_m(own_lat, own_lon,
@@ -321,7 +324,7 @@ void ais_display_update(int n, float own_lat, float own_lon,
             int ty = DISPLAY_CY - (int)(r_px * cosf(rel_rad));
 
             // Target COG relative to screen (head-up)
-            float tgt_cog = g_ais_targets[t].cog - ref_rot;
+            float tgt_cog = (isfinite(g_ais_targets[t].cog) ? g_ais_targets[t].cog : 0.0f) - ref_rot;
             float ta = tgt_cog * DEG_TO_RAD;
 
             lv_color_t tgt_col = lv_color_make(0, 180, 255);
@@ -559,10 +562,25 @@ static int ais_find_or_alloc(uint32_t mmsi) {
     if (g_ais_target_count < AIS_MAX_TARGETS) {
         int idx = g_ais_target_count++;
         memset(&g_ais_targets[idx], 0, sizeof(AisTarget));
+        g_ais_targets[idx].lat = NAN;
+        g_ais_targets[idx].lon = NAN;
+        g_ais_targets[idx].cog = NAN;
+        g_ais_targets[idx].sog = NAN;
         strncpy(g_ais_targets[idx].mmsi, mmsi_str, 11);
         g_ais_targets[idx].mmsi[11] = '\0';
         g_ais_targets[idx].valid = true;
         return idx;
+    }
+    if (nmea0183::enabled()) {
+        int oldest = 0;
+        for (int i = 1; i < AIS_MAX_TARGETS; ++i)
+            if (millis() - g_ais_targets[i].stream_seen > millis() - g_ais_targets[oldest].stream_seen) oldest = i;
+        auto& target = g_ais_targets[oldest];
+        memset(&target, 0, sizeof(target));
+        strcpy(target.mmsi, mmsi_str);
+        target.lat = target.lon = target.cog = target.sog = NAN;
+        target.valid = true;
+        return oldest;
     }
     return -1;
 }
@@ -581,6 +599,7 @@ void ais_n2k_update_position(uint32_t mmsi, double lat, double lon,
         g_ais_targets[idx].lon = (float)lon;
         g_ais_targets[idx].cog = (float)cog_deg;
         g_ais_targets[idx].sog = (float)sog_kn;
+        if (nmea0183::enabled()) g_ais_targets[idx].stream_seen = millis();
     }
     xSemaphoreGive(g_ais_mutex);
 }
