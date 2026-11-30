@@ -90,6 +90,8 @@ inline void set_temperature_k(float temp) { set_sensor_value(SCREEN1_COOLANT_TEM
 
 // Mutex initialization
 void init_sensor_mutex();
+void init_nmea0183_sensor_input();
+void ingest_nmea0183_value(const char* path, float value, const char* unit, const char* description);
 
 // Signal K control functions
 void enable_signalk(const char* ssid, const char* password, const char* server_ip, uint16_t server_port);

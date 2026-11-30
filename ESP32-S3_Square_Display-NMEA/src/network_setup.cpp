@@ -3,6 +3,7 @@
 #include "gauge_config.h"
 #include "version.h"
 #include "n2k_gateway.h"
+#include <nmea0183_network.h>
 #include "ota_guard.h"
 #include "ota_check.h"
 #include <Arduino.h>
@@ -1030,6 +1031,7 @@ void handle_gauges_page() {
     html += STYLE;
     html += "<title>Gauge Calibration</title></head><body><div class='container'>";
     html += "<h2>Gauge Calibration</h2>";
+    if (nmea0183::enabled()) html += "<p>NMEA0183 input: existing field selections are preserved. Availability depends on the sentences received; XDR requires an exact documented transducer name.</p>";
 
     // Test mode toggle — AJAX, no full page reload
     html += "<div style='margin-bottom:16px;text-align:center;'>";
@@ -1078,7 +1080,19 @@ void handle_gauges_page() {
     for (int i = 0; i < n2k_all_fields_count; ++i) {
         N2kField f = n2k_all_fields[i];
         html += "<option value=\""; html += (int)f; html += "\">";
-        html += n2k_field_label(f); html += "</option>";
+        String label = n2k_field_label(f);
+        if (nmea0183::enabled()) {
+            int bracket = label.lastIndexOf(" [");
+            if (bracket > 0) label = label.substring(0, bracket);
+            bool supported = f == N2K_GNSS_DATETIME || f == N2K_SYSTEM_TIME ||
+                             f == N2K_TEMPERATURE || f == N2K_BAROMETRIC_PRESSURE ||
+                             f == N2K_MAGNETIC_VARIATION_HDG;
+            for (size_t j = 0; j < static_cast<size_t>(nmea0183::Field::Count); ++j) {
+                if (nmea0183::mapping(static_cast<nmea0183::Field>(j)).n2k == f) supported = true;
+            }
+            label += supported ? " (NMEA0183)" : " (unavailable via NMEA0183)";
+        }
+        html += label; html += "</option>";
     }
     html += "<option value=\"__custom__\">Custom path...</option>';\n";
 
@@ -2665,11 +2679,8 @@ void handle_network_page() {
     {
         const N2kGwSettings& gw = n2k_gw_settings();
         auto sel = [](bool on) { return on ? String(" selected") : String(""); };
-        html += "<h3 style='margin-top:22px;'>NMEA 2000 data source</h3>";
+        html += nmea0183::network_form(true, gw.use_wifi);
         html += "<div class='form-row'><label>Status:</label><span id='n2kstat' style='color:#888'>checking...</span></div>";
-        html += "<div class='form-row'><label>Source:</label><select name='src' id='n2ksrc' onchange='n2kSrcChanged()'>"
-                "<option value='can'" + sel(!gw.use_wifi) + ">CAN port (wired to the NMEA 2000 bus)</option>"
-                "<option value='wifi'" + sel(gw.use_wifi) + ">WiFi gateway</option></select></div>";
         html += "<div id='n2kgw' style='display:" + String(gw.use_wifi ? "block" : "none") + "'>";
         html += "<div class='form-row'><label>Gateway format:</label><select name='fmt'>";
         for (uint8_t f = N2KGW_FMT_YDRAW; f <= N2KGW_FMT_SEASMART; f++) {
@@ -2679,7 +2690,7 @@ void handle_network_page() {
         html += "<div class='form-row'><label>Connection:</label><select name='proto' id='n2kproto' onchange='n2kSrcChanged()'>"
                 "<option value='tcp'" + sel(!gw.udp) + ">TCP (display connects to the gateway)</option>"
                 "<option value='udp'" + sel(gw.udp) + ">UDP (gateway sends to the display)</option></select></div>";
-        html += "<div class='form-row' id='n2khostrow'><label>Gateway IP address:</label><input name='host' type='text' value='" + html_attr_escape(gw.host) + "' placeholder='e.g. 192.168.4.1'></div>";
+        html += "<div class='form-row' id='n2khostrow'><label>Gateway hostname/IP:</label><input name='host' type='text' value='" + html_attr_escape(gw.host) + "' placeholder='e.g. 192.168.4.1'></div>";
         html += "<div class='form-row'><label>Port:</label><input name='port' type='number' min='1' max='65535' value='" + (gw.port ? String(gw.port) : String("")) + "'></div>";
         html += "<p style='color:#888;font-size:0.85em;margin:4px 0 0'>Use the data format, port and protocol set up on your gateway's own settings page. "
                 "The display only receives data and never sends anything to the gateway or the NMEA 2000 bus. "
@@ -2736,6 +2747,7 @@ void handle_network_page() {
             "function pollN2k(){"
               "fetch('/n2k-stats').then(function(r){return r.json();}).then(function(d){"
                 "var el=document.getElementById('n2kstat');"
+                "if(typeof d.accepted==='number'){el.textContent='NMEA0183: '+d.status;return;}"
                 "var via=d.src==='wifi'?' via WiFi gateway':'';"
                 "if(d.pgns>0){"
                   "el.style.color='#4a4';el.style.fontWeight='bold';"
@@ -2752,7 +2764,7 @@ void handle_network_page() {
             "}"
             "pollN2k();"
             "function n2kSrcChanged(){"
-              "document.getElementById('n2kgw').style.display=document.getElementById('n2ksrc').value==='wifi'?'block':'none';"
+              "nmeaSourceChanged();"
               "document.getElementById('n2khostrow').style.display=document.getElementById('n2kproto').value==='tcp'?'':'none';"
             "}"
             "n2kSrcChanged();"
@@ -2766,13 +2778,15 @@ void handle_network_page() {
 // Reads the NMEA 2000 data source fields posted with the Network form.
 // Returns false (with a message) if the WiFi gateway settings are incomplete.
 static bool read_n2k_source_args(N2kGwSettings& gw, String& problem) {
+    gw = n2k_gw_settings();
     gw.use_wifi = config_server.arg("src") == "wifi";
+    if (!gw.use_wifi) return true;
     gw.format = (uint8_t)constrain(config_server.arg("fmt").toInt(), N2KGW_FMT_YDRAW, N2KGW_FMT_SEASMART);
     gw.udp = config_server.arg("proto") == "udp";
     gw.host = config_server.arg("host");
     gw.host.trim();
-    long port = config_server.arg("port").toInt();
-    gw.port = (port >= 1 && port <= 65535) ? (uint16_t)port : 0;
+    gw.port = 0;
+    nmea0183::parse_port(config_server.arg("port").c_str(), gw.port);
 
     if (gw.use_wifi && gw.port == 0) problem = "Please enter the gateway's port (1-65535).";
     else if (gw.use_wifi && !gw.udp && gw.host.length() == 0) problem = "Please enter the gateway's IP address.";
@@ -2781,10 +2795,16 @@ static bool read_n2k_source_args(N2kGwSettings& gw, String& problem) {
 
 void handle_save_wifi() {
     if (config_server.method() == HTTP_POST) {
+        nmea0183::Settings input;
+        String input_problem;
+        if (!nmea0183::read_settings(config_server, input, input_problem, true)) {
+            config_server.send(400, "text/plain", input_problem);
+            return;
+        }
         // Check the NMEA 2000 data source first so nothing is saved if it's incomplete.
         N2kGwSettings gw;
         String problem;
-        bool has_src = config_server.hasArg("src");
+        bool has_src = config_server.hasArg("src") && input.mode == 0;
         if (has_src && !read_n2k_source_args(gw, problem)) {
             String html = "<html><head>";
             html += STYLE;
@@ -2793,10 +2813,18 @@ void handle_save_wifi() {
             config_server.send(400, "text/html", html);
             return;
         }
+        if (has_src && !n2k_gw_save(gw)) {
+            config_server.send(500, "text/plain", "Could not save NMEA2000 source settings. Not rebooting.");
+            return;
+        }
+        if (config_server.hasArg("src") && !nmea0183::save_settings(input)) {
+            config_server.send(500, "text/plain", "Could not save NMEA0183 settings. Not rebooting.");
+            return;
+        }
         saved_ssid = config_server.arg("ssid");
         saved_password = config_server.arg("password");
-        saved_signalk_ip = config_server.arg("signalk_ip");
-        saved_signalk_port = config_server.arg("signalk_port").toInt();
+        if (config_server.hasArg("signalk_ip")) saved_signalk_ip = config_server.arg("signalk_ip");
+        if (config_server.hasArg("signalk_port")) saved_signalk_port = config_server.arg("signalk_port").toInt();
         saved_hostname = config_server.arg("hostname");
         if (config_server.hasArg("wifi_wait")) {
             long w = config_server.arg("wifi_wait").toInt();
@@ -2806,7 +2834,6 @@ void handle_save_wifi() {
         }
         save_preferences();
         if (has_src) {
-            n2k_gw_save(gw);
             Serial.printf("[N2K-WiFi] Saved: source=%s fmt=%u %s %s:%u\n", gw.use_wifi ? "wifi" : "can",
                           gw.format, gw.udp ? "UDP" : "TCP", gw.host.c_str(), gw.port);
         }
@@ -3251,10 +3278,17 @@ void setup_network() {
     config_server.on("/assets/upload", HTTP_POST, handle_assets_upload_post, handle_assets_upload);
     config_server.on("/assets/delete", HTTP_POST, handle_assets_delete);
     config_server.on("/network", handle_network_page);
+    config_server.on("/nmea0183-status", HTTP_GET, []() {
+        config_server.send(200, "application/json", nmea0183::status_json());
+    });
     config_server.on("/save-wifi", HTTP_POST, handle_save_wifi);
     config_server.on("/scan-wifi", HTTP_GET, handle_scan_wifi);
     config_server.on("/scan-wifi-results", HTTP_GET, handle_scan_wifi_results);
     config_server.on("/n2k-stats", HTTP_GET, []() {
+        if (nmea0183::enabled()) {
+            config_server.send(200, "application/json", nmea0183::status_json());
+            return;
+        }
         String json = "{\"pgns\":" + String(get_n2k_msg_count());
         if (n2k_gw_enabled()) {
             json += ",\"src\":\"wifi\",\"gw\":\"" + json_escape(n2k_gw_status()) + "\"";
