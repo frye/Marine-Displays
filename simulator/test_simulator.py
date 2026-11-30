@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from aiohttp import WSServerHandshakeError
 from aiohttp.test_utils import TestClient, TestServer
 
 import images
@@ -84,6 +85,67 @@ class ImageTests(unittest.TestCase):
 
 
 class NetworkTests(unittest.IsolatedAsyncioTestCase):
+    async def test_websocket_reserves_bridge_during_handshake(self):
+        bridge = server.Bridge(argparse.Namespace(port=18745))
+        app = server.web.Application()
+        app.router.add_get("/bridge", bridge.websocket)
+        prepare = server.web.WebSocketResponse.prepare
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def delayed_prepare(ws, request):
+            if not entered.is_set():
+                entered.set()
+                await release.wait()
+            return await prepare(ws, request)
+
+        async with TestClient(TestServer(app)) as client:
+            with patch.object(server.web.WebSocketResponse, "prepare", delayed_prepare):
+                owner = asyncio.ensure_future(client.ws_connect(
+                    "/bridge", headers={"Origin": "http://127.0.0.1:18745"}))
+                second = None
+                try:
+                    await asyncio.wait_for(entered.wait(), 2)
+                    with self.assertRaises(ConnectionError):
+                        await bridge.send({"type": "probe"})
+                    with self.assertRaises(WSServerHandshakeError) as error:
+                        second = await client.ws_connect(
+                            "/bridge", headers={"Origin": "http://127.0.0.1:18745"})
+                    self.assertEqual(error.exception.status, 409)
+                finally:
+                    release.set()
+                    if second:
+                        await second.close()
+                    first = await asyncio.wait_for(owner, 2)
+                    try:
+                        if second is None:
+                            await bridge.send({"type": "probe"})
+                            self.assertEqual(await asyncio.wait_for(first.receive_json(), 2), {"type": "probe"})
+                    finally:
+                        await first.close()
+
+    async def test_failed_websocket_handshake_releases_reservation(self):
+        bridge = server.Bridge(argparse.Namespace(port=18745))
+        app = server.web.Application()
+        app.router.add_get("/bridge", bridge.websocket)
+
+        async def fail_prepare(ws, request):
+            raise RuntimeError("handshake failed")
+
+        task = bridge.spawn(asyncio.Event().wait())
+        try:
+            with patch.object(server, "require_origin"), \
+                    patch.object(server.web.WebSocketResponse, "prepare", fail_prepare):
+                with self.assertRaisesRegex(RuntimeError, "handshake failed"):
+                    await bridge.websocket(None)
+            self.assertFalse(task.done())
+            async with TestClient(TestServer(app)) as client:
+                async with client.ws_connect("/bridge", headers={"Origin": "http://127.0.0.1:18745"}):
+                    self.assertIsNotNone(bridge.ws)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
     async def test_configured_hostname_ipv4_and_port_work_without_opening_other_endpoints(self):
         payload = packet("nmea0183")
 

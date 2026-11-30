@@ -39,6 +39,84 @@ test('HTTP forwarding acknowledges incoming NAT flows and preserves host IDs thr
   assert.equal(network.hostToGuest.size, 0);
 });
 
+test('completed HTTP flows release mappings only after both FINs in either order', () => {
+  for (const guestFirst of [true, false]) {
+    const sent = [], received = [];
+    let pending = new Uint8Array();
+    const emu = {
+      net_tcp_connect: () => 7,
+      net_tcp_opened: () => {},
+      net_tcp_send: (_id, bytes) => received.push([...bytes]),
+      net_tcp_close: (id, abort) => received.push([id, abort]),
+      net_event_drain: () => { const result = pending; pending = new Uint8Array(); return result; },
+    };
+    const network = new Network(emu, message => sent.push(message), assert.fail);
+    const host = 0x80000001;
+    network.receive({ type: 'accept', id: host, port: 80 });
+    network.receive({ type: 'data', id: host, data: [1, 2, 3] });
+    network.receive({ type: 'close', id: host, abort: false });
+    if (guestFirst) pending = new Uint8Array([...event(2, 7, [42]), ...event(3, 7, [0])]);
+    network.poll();
+    assert.deepEqual(received, [[1, 2, 3]]);
+    assert.equal(network.hostToGuest.get(host), 7);
+    if (guestFirst) {
+      assert.deepEqual(sent.slice(-2), [
+        { type: 'data', id: host, data: [42] }, { type: 'close', id: host, abort: false },
+      ]);
+    }
+    network.poll();
+    assert.deepEqual(received, [[1, 2, 3], [7, false]]);
+    if (!guestFirst) {
+      assert.equal(network.hostToGuest.get(host), 7);
+      pending = new Uint8Array([...event(2, 7, [42]), ...event(3, 7, [0])]);
+      network.poll();
+      assert.deepEqual(sent.slice(-2), [
+        { type: 'data', id: host, data: [42] }, { type: 'close', id: host, abort: false },
+      ]);
+    }
+    assert.equal(network.hostToGuest.size, 0);
+    assert.equal(network.guestToHost.size, 0);
+    assert.equal(network.pending.size, 0);
+  }
+});
+
+test('host abort drops incoming HTTP flow mappings and queued data', () => {
+  const calls = [];
+  const network = new Network({
+    net_tcp_connect: () => 7,
+    net_tcp_opened: () => {},
+    net_tcp_close: (...args) => calls.push(args),
+    net_event_drain: () => new Uint8Array(),
+  }, assert.fail, assert.fail);
+  network.receive({ type: 'accept', id: 0x80000001, port: 80 });
+  network.receive({ type: 'data', id: 0x80000001, data: [1] });
+  network.receive({ type: 'close', id: 0x80000001, abort: true });
+  assert.deepEqual(calls, [[7, true]]);
+  assert.equal(network.pending.size, 0);
+  assert.equal(network.hostToGuest.size, 0);
+  assert.equal(network.guestToHost.size, 0);
+});
+
+test('repeated completed HTTP flows do not accumulate mappings', () => {
+  let pending = new Uint8Array();
+  const network = new Network({
+    net_tcp_connect: () => 7,
+    net_tcp_opened: () => {},
+    net_tcp_close: () => {},
+    net_event_drain: () => { const result = pending; pending = new Uint8Array(); return result; },
+  }, () => {}, assert.fail);
+  for (let i = 1; i <= 25; i++) {
+    const host = 0x80000000 + i;
+    network.receive({ type: 'accept', id: host, port: 80 });
+    network.receive({ type: 'close', id: host, abort: false });
+    network.poll();
+    pending = event(3, 7, [0]);
+    network.poll();
+    assert.equal(network.hostToGuest.size, 0);
+    assert.equal(network.guestToHost.size, 0);
+  }
+});
+
 test('UDP injection preserves datagram bytes and source endpoint', () => {
   let received;
   const sent = [];

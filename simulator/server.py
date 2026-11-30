@@ -57,6 +57,7 @@ class Bridge:
     def __init__(self, args):
         self.args = args
         self.ws = None
+        self.ws_owner = None
         self.flows = {}
         self.connecting = set()
         self.connection_tasks = {}
@@ -188,11 +189,18 @@ class Bridge:
 
     async def websocket(self, request):
         require_origin(request, self.args.port)
-        if self.ws is not None:
+        if self.ws_owner is not None:
             raise web.HTTPConflict(text="Only one simulator may own the network bridge")
         ws = web.WebSocketResponse(max_msg_size=MAX_QUEUE, heartbeat=20)
-        await ws.prepare(request)
-        self.ws = ws
+        self.ws_owner = ws
+        try:
+            await ws.prepare(request)
+            self.ws = ws
+            return await self.serve_websocket(ws)
+        finally:
+            self.ws_owner = None
+
+    async def serve_websocket(self, ws):
         try:
             async for event in ws:
                 if event.type != WSMsgType.TEXT:
