@@ -163,11 +163,13 @@ class Bridge:
                 reader, writer = await asyncio.open_connection(self.args.gateway_host, self.args.gateway_port)
             self.flows[flow] = writer
             self.connecting.discard(flow)
+            self.guest_done[flow] = asyncio.Event()
             self.credits[flow] = MAX_QUEUE
             self.stats["tcpOpened"] += 1
             await self.send({"type": "opened", "id": flow, "ok": True})
             opened = True
             await self.copy_from_host(flow, reader)
+            await self.guest_done[flow].wait()
         except (OSError, TimeoutError, ConnectionError) as error:
             LOG.warning("Gateway: %s", error)
             if self.ws and not self.ws.closed:
@@ -179,6 +181,7 @@ class Bridge:
                 writer.close()
             self.flows.pop(flow, None)
             self.connecting.discard(flow)
+            self.guest_done.pop(flow, None)
             self.credits.pop(flow, None)
             self.readers.pop(flow, None)
 

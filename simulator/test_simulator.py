@@ -98,6 +98,8 @@ class NetworkTests(unittest.IsolatedAsyncioTestCase):
         messages = []
         async def send(message):
             messages.append(message)
+            if message["type"] == "close":
+                bridge.guest_done[message["id"]].set()
         bridge.send = send
         try:
             await bridge.connect({"id": 1, "ip": "127.0.0.1", "port": port})
@@ -188,6 +190,68 @@ class NetworkTests(unittest.IsolatedAsyncioTestCase):
             endpoint.close()
             await endpoint.wait_closed()
 
+    async def test_gateway_host_half_close_preserves_firmware_response(self):
+        response = asyncio.get_running_loop().create_future()
+
+        async def gateway(reader, writer):
+            try:
+                writer.write(b"request")
+                await writer.drain()
+                writer.write_eof()
+                response.set_result(await reader.read())
+            finally:
+                writer.close()
+
+        endpoint = await asyncio.start_server(gateway, "127.0.0.1", 0)
+        port = endpoint.sockets[0].getsockname()[1]
+        bridge = server.Bridge(argparse.Namespace(port=18745, gateway_host="127.0.0.1", gateway_port=port))
+        app = server.web.Application()
+        app.router.add_get("/bridge", bridge.websocket)
+        try:
+            async with TestClient(TestServer(app)) as client:
+                async with client.ws_connect("/bridge", headers={"Origin": "http://127.0.0.1:18745"}) as ws:
+                    await ws.send_json({"type": "open", "id": 7, "ip": "192.168.4.1", "port": port})
+                    self.assertTrue((await asyncio.wait_for(ws.receive_json(), 2))["ok"])
+                    self.assertEqual(bytes((await asyncio.wait_for(ws.receive_json(), 2))["data"]), b"request")
+                    self.assertEqual(await asyncio.wait_for(ws.receive_json(), 2),
+                                     {"type": "close", "id": 7, "abort": False})
+                    self.assertIn(7, bridge.flows)
+                    await ws.send_json({"type": "data", "id": 7, "data": list(b"firmware-response")})
+                    await ws.send_json({"type": "close", "id": 7, "abort": False})
+                    self.assertEqual(await asyncio.wait_for(response, 2), b"firmware-response")
+        finally:
+            endpoint.close()
+            await endpoint.wait_closed()
+
+    async def test_gateway_guest_half_close_still_receives_host_response(self):
+        async def gateway(reader, writer):
+            try:
+                request = await reader.read()
+                writer.write(b"reply:" + request)
+                await writer.drain()
+                writer.write_eof()
+            finally:
+                writer.close()
+
+        endpoint = await asyncio.start_server(gateway, "127.0.0.1", 0)
+        port = endpoint.sockets[0].getsockname()[1]
+        bridge = server.Bridge(argparse.Namespace(port=18745, gateway_host="127.0.0.1", gateway_port=port))
+        app = server.web.Application()
+        app.router.add_get("/bridge", bridge.websocket)
+        try:
+            async with TestClient(TestServer(app)) as client:
+                async with client.ws_connect("/bridge", headers={"Origin": "http://127.0.0.1:18745"}) as ws:
+                    await ws.send_json({"type": "open", "id": 7, "ip": "192.168.4.1", "port": port})
+                    self.assertTrue((await asyncio.wait_for(ws.receive_json(), 2))["ok"])
+                    await ws.send_json({"type": "data", "id": 7, "data": list(b"request")})
+                    await ws.send_json({"type": "close", "id": 7, "abort": False})
+                    self.assertEqual(bytes((await asyncio.wait_for(ws.receive_json(), 2))["data"]), b"reply:request")
+                    self.assertEqual(await asyncio.wait_for(ws.receive_json(), 2),
+                                     {"type": "close", "id": 7, "abort": False})
+        finally:
+            endpoint.close()
+            await endpoint.wait_closed()
+
     async def test_gateway_bridge_moves_real_tcp_bytes_and_rejects_other_targets(self):
         received = []
 
@@ -204,6 +268,8 @@ class NetworkTests(unittest.IsolatedAsyncioTestCase):
 
         async def send(data):
             await messages.put(data)
+            if data["type"] == "close":
+                bridge.guest_done[data["id"]].set()
         bridge.send = send
         task = asyncio.create_task(bridge.connect({"id": 7, "ip": "192.168.4.1", "port": 10110}))
         opened = await asyncio.wait_for(messages.get(), 2)
