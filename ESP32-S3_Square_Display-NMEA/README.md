@@ -27,6 +27,8 @@ It features:
 
 ### NMEA 2000 over WiFi
 
+For firmware development without hardware, use the [browser simulator](../simulator/README.md). It runs this project's normal merged firmware image with virtual display/touch/SD hardware and TCP or UDP gateway input, without a CAN connection.
+
 Instead of wiring the display to the CAN bus, it can take the same NMEA 2000 data from a WiFi gateway. In the display's web page go to **Network Setup → Data source**, choose **WiFi gateway (NMEA2000)** and enter:
 
 - **Gateway format**: YD RAW (Yacht Devices YDWG-02 / YDEN-02), Actisense NGT binary, or SeaSmart `$PCDIN` (Digital Yacht, Chetco and others). Use whatever your gateway is set to send.
