@@ -252,6 +252,108 @@ class NetworkTests(unittest.IsolatedAsyncioTestCase):
             endpoint.close()
             await endpoint.wait_closed()
 
+    async def test_gateway_abort_cancels_pending_connection_and_allows_id_reuse(self):
+        async def gateway(reader, writer):
+            try:
+                await reader.read()
+            finally:
+                writer.close()
+
+        endpoint = await asyncio.start_server(gateway, "127.0.0.1", 0)
+        port = endpoint.sockets[0].getsockname()[1]
+        try:
+            for phase in ("dns", "socket"):
+                with self.subTest(phase=phase):
+                    bridge = server.Bridge(argparse.Namespace(
+                        port=18745, gateway_host="127.0.0.1", gateway_port=port))
+                    app = server.web.Application()
+                    app.router.add_get("/bridge", bridge.websocket)
+                    started = asyncio.Event()
+                    cancelled = asyncio.Event()
+                    attempts = 0
+                    open_connection = asyncio.open_connection
+
+                    async def pause_first_attempt():
+                        nonlocal attempts
+                        attempts += 1
+                        if attempts == 1:
+                            started.set()
+                            try:
+                                await asyncio.Event().wait()
+                            finally:
+                                cancelled.set()
+
+                    async def allowed_target(ip, target_port):
+                        if phase == "dns":
+                            await pause_first_attempt()
+                        return True
+
+                    async def connect_socket(host, target_port):
+                        if phase == "socket":
+                            await pause_first_attempt()
+                        return await open_connection(host, target_port)
+
+                    async with TestClient(TestServer(app)) as client:
+                        async with client.ws_connect(
+                                "/bridge", headers={"Origin": "http://127.0.0.1:18745"}) as ws:
+                            with patch.object(bridge, "allowed_target", allowed_target), \
+                                    patch.object(server.asyncio, "open_connection", connect_socket):
+                                request = {"type": "open", "id": 7, "ip": "192.168.4.1", "port": port}
+                                await ws.send_json(request)
+                                await asyncio.wait_for(started.wait(), 2)
+                                await ws.send_json({"type": "close", "id": 7, "abort": True})
+                                await asyncio.wait_for(cancelled.wait(), 2)
+                                await ws.send_json(request)
+                                opened = await asyncio.wait_for(ws.receive_json(), 2)
+                                self.assertEqual(opened, {"type": "opened", "id": 7, "ok": True})
+                                self.assertEqual(bridge.stats["tcpOpened"], 1)
+                                await ws.send_json({"type": "close", "id": 7, "abort": True})
+        finally:
+            endpoint.close()
+            await endpoint.wait_closed()
+
+    async def test_gateway_abort_before_connection_task_starts(self):
+        bridge = server.Bridge(argparse.Namespace(port=18745))
+        started = asyncio.Event()
+
+        async def allowed_target(ip, port):
+            started.set()
+            await asyncio.Event().wait()
+
+        class BufferedWebSocket:
+            closed = False
+
+            def __init__(self):
+                self.events = iter([
+                    argparse.Namespace(type=server.WSMsgType.TEXT,
+                                       data='{"type":"open","id":7,"ip":"192.168.4.1","port":10110}'),
+                    argparse.Namespace(type=server.WSMsgType.TEXT,
+                                       data='{"type":"close","id":7,"abort":true}'),
+                ])
+                self.started_after_abort = None
+
+            async def prepare(self, request):
+                pass
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                event = next(self.events, None)
+                if event is not None:
+                    return event
+                await asyncio.sleep(0)
+                self.started_after_abort = started.is_set()
+                raise StopAsyncIteration
+
+        ws = BufferedWebSocket()
+        with patch.object(server, "require_origin"), \
+                patch.object(server.web, "WebSocketResponse", return_value=ws), \
+                patch.object(bridge, "allowed_target", allowed_target):
+            await bridge.websocket(None)
+        self.assertFalse(ws.started_after_abort)
+        self.assertFalse(bridge.connection_tasks)
+
     async def test_gateway_bridge_moves_real_tcp_bytes_and_rejects_other_targets(self):
         received = []
 

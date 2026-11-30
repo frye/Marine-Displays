@@ -59,6 +59,7 @@ class Bridge:
         self.ws = None
         self.flows = {}
         self.connecting = set()
+        self.connection_tasks = {}
         self.guest_done = {}
         self.credits = {}
         self.readers = {}
@@ -204,7 +205,14 @@ class Bridge:
                 if flow is not None and (not isinstance(flow, int) or not 0 <= flow <= 0xFFFFFFFF):
                     raise ValueError("Invalid flow identifier")
                 if kind == "open":
-                    self.spawn(self.connect(message))
+                    if flow in self.connection_tasks or flow in self.flows:
+                        raise ValueError("TCP flow identifier already in use")
+                    task = self.spawn(self.connect(message))
+                    self.connection_tasks[flow] = task
+                    def forget_connection(done, flow=flow):
+                        if self.connection_tasks.get(flow) is done:
+                            self.connection_tasks.pop(flow)
+                    task.add_done_callback(forget_connection)
                 elif kind == "data":
                     data = bytes(message["data"])
                     if len(data) > 16384:
@@ -217,7 +225,10 @@ class Bridge:
                             await writer.drain()
                 elif kind == "close":
                     writer = self.flows.get(flow)
-                    if writer:
+                    if message.get("abort") and (task := self.connection_tasks.get(flow)):
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+                    elif writer:
                         if done := self.guest_done.get(flow):
                             done.set()
                         if message.get("abort"):
