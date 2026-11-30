@@ -1,4 +1,5 @@
 #include "nmea0183_network.h"
+#include "nmea0183_retry.h"
 
 #include <Preferences.h>
 #include <WiFi.h>
@@ -125,31 +126,32 @@ static void receiver(void* argument) {
     WiFiUDP udp;
     bool listening = false;
     uint8_t buffer[1024];
-    uint32_t next = 0, last_bytes = 0;
+    RetryTimer retry;
+    uint32_t last_bytes = 0;
     while (running) {
         uint32_t now = millis();
         if (WiFi.status() != WL_CONNECTED) {
             client.stop(); if (listening) udp.stop();
-            listening = false; decoder->reset();
+            listening = false; decoder->reset(); retry.reset();
             set_status("Waiting for WiFi");
             vTaskDelay(pdMS_TO_TICKS(250)); continue;
         }
         if (s.mode == 1) {
             if (!client.connected() && !client.available()) {
-                if (static_cast<int32_t>(now - next) < 0) { vTaskDelay(pdMS_TO_TICKS(50)); continue; }
+                if (retry.waiting(now)) { vTaskDelay(pdMS_TO_TICKS(50)); continue; }
                 client.stop(); decoder->reset();
                 set_status("Connecting (TCP)");
                 if (!client.connect(s.host.c_str(), s.port, 3000)) {
-                    set_status("TCP connection failed; retrying"); next = millis() + 5000;
+                    set_status("TCP connection failed; retrying"); retry.schedule(millis(), 5000);
                     vTaskDelay(pdMS_TO_TICKS(10)); continue;
                 }
-                client.setNoDelay(true); last_bytes = millis();
+                client.setNoDelay(true); last_bytes = millis(); retry.reset();
                 set_status("Connected (TCP), waiting for valid NMEA0183");
             }
             int n = client.read(buffer, sizeof(buffer));
             if (n > 0) { decoder->feed(buffer, n, millis()); last_bytes = millis(); }
             if (millis() - last_bytes > 30000) {
-                client.stop(); decoder->reset(); next = millis() + 1000;
+                client.stop(); decoder->reset(); retry.schedule(millis(), 1000);
                 set_status("TCP idle for 30 s; reconnecting");
             }
         } else {

@@ -1,8 +1,10 @@
 #include "nmea0183.h"
+#include "nmea0183_retry.h"
 
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <map>
 #include <string>
 #include <vector>
@@ -21,7 +23,10 @@ struct Capture : Sink {
     void datetime(const char* iso) override { time = iso; }
     void ais(const AisReport& r) override { targets.push_back(r); }
     void expect(Field f, double v) {
-        assert(values.count(f));
+        if (!values.count(f)) {
+            fprintf(stderr, "%s: missing value\n", mapping(f).path);
+            exit(EXIT_FAILURE);
+        }
         if (fabs(values[f] - v) > 0.00001) {
             fprintf(stderr, "%s: got %.9f expected %.9f\n", mapping(f).path, values[f], v);
             assert(false);
@@ -148,6 +153,42 @@ static void measurements() {
     assert(fabs(90 * RAD * heading.n2k_scale - 90) < 0.00001);
     assert(mapping(Field::Rpm).n2k == 1 && mapping(Field::Rpm2).n2k == 100);
 }
+static void alternate_units() {
+    struct Case { const char* body; Field field; double expected; };
+    const Case cases[] = {
+        {"GPVTG,,T,,M,,N,18.52,K,A", Field::Sog, 18.52 / 3.6},
+        {"IIVHW,,T,,M,-1,N,7.2,K", Field::WaterSpeed, 2},
+        {"IIMWD,250,T,245,M,10,N,,M", Field::Tws, 10 * KNOT},
+        {"IIMMB,29.9,I,,B", Field::Pressure, 29.9 * 3386.389},
+        {"IIMDA,29.9,I,,B,20,C,18,C,65,50,12,C,270,T,265,M,12,N,,M", Field::Pressure, 29.9 * 3386.389},
+        {"IIMDA,29.9,I,,B,20,C,18,C,65,50,12,C,270,T,265,M,12,N,,M", Field::Tws, 12 * KNOT},
+        {"GPVTG,,T,,M,0,N,18.52,K,A", Field::Sog, 0},
+        {"IIMWD,250,T,245,M,10,N,0,M", Field::Tws, 0},
+        {"IIMMB,29.9,I,1.013,B", Field::Pressure, 101300}
+    };
+    for (const auto& test : cases) {
+        Capture c; Decoder d(c);
+        send(d, test.body);
+        c.expect(test.field, test.expected);
+    }
+    Capture c; Decoder d(c);
+    send(d, "GPVTG,,T,,M,,N,18.52,M,A");
+    send(d, "IIMMB,29.9,X,,B");
+    assert(c.values.empty());
+}
+static void reconnect_timer() {
+    RetryTimer retry;
+    assert(!retry.waiting(0x80000000U));
+    retry.schedule(0xfffffff0U, 5000);
+    assert(retry.waiting(0xfffffff1U));
+    assert(retry.waiting(0x00001377U));
+    assert(!retry.waiting(0x00001378U));
+    assert(!retry.waiting(0x80001378U));
+    retry.schedule(100, 1000);
+    assert(retry.waiting(1099));
+    retry.reset();
+    assert(!retry.waiting(1099));
+}
 static std::string ais_payload(unsigned type, bool unavailable = false) {
     size_t size = type == 5 ? 424 : type == 19 ? 312 : type == 24 ? 160 : 168;
     std::vector<unsigned> bits((size + 5) / 6 * 6);
@@ -226,7 +267,7 @@ static void noise_recovery() {
     c.expect(Field::HeadingTrue, 123 * RAD);
 }
 int main() {
-    framing_and_validity(); measurements(); ais(); noise_recovery();
+    framing_and_validity(); measurements(); alternate_units(); reconnect_timer(); ais(); noise_recovery();
     uint16_t port = 0;
     for (const char* text : {"", "0", "-1", "65536", "123abc", "1.5", " 80", "999999999999999"})
         assert(!parse_port(text, port));

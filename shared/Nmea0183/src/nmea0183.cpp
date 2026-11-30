@@ -324,8 +324,9 @@ bool Decoder::sentence(char** f, size_t n) {
         if (!mode_valid(9)) return true;
         if (is(2, "T")) emit(Field::Cog, angle(1));
         if (is(4, "M")) emit(Field::CogMagnetic, angle(3));
-        if (is(6, "N")) emit(Field::Sog, positive(5) * KNOT);
-        else if (is(8, "K")) emit(Field::Sog, positive(7) / 3.6);
+        double s = is(6, "N") ? positive(5) * KNOT : NAN;
+        if (!isfinite(s) && is(8, "K")) s = positive(7) / 3.6;
+        emit(Field::Sog, s);
         return true;
     }
     if (eq(type, "HDT") || eq(type, "HDM")) {
@@ -351,8 +352,9 @@ bool Decoder::sentence(char** f, size_t n) {
     if (eq(type, "VHW")) {
         if (is(2, "T")) emit(Field::HeadingTrue, angle(1));
         if (is(4, "M")) emit(Field::HeadingMagnetic, angle(3));
-        if (is(6, "N")) emit(Field::WaterSpeed, positive(5) * KNOT);
-        else if (is(8, "K")) emit(Field::WaterSpeed, positive(7) / 3.6);
+        double s = is(6, "N") ? positive(5) * KNOT : NAN;
+        if (!isfinite(s) && is(8, "K")) s = positive(7) / 3.6;
+        emit(Field::WaterSpeed, s);
         return true;
     }
     if (eq(type, "VLW")) {
@@ -396,8 +398,9 @@ bool Decoder::sentence(char** f, size_t n) {
     }
     if (eq(type, "MWD")) {
         if (is(2, "T")) emit(Field::Twd, angle(1));
-        if (is(8, "M")) emit(Field::Tws, positive(7));
-        else if (is(6, "N")) emit(Field::Tws, positive(5) * KNOT);
+        double s = is(8, "M") ? positive(7) : NAN;
+        if (!isfinite(s) && is(6, "N")) s = positive(5) * KNOT;
+        emit(Field::Tws, s);
         return true;
     }
     if (eq(type, "VDR")) {
@@ -434,16 +437,18 @@ bool Decoder::sentence(char** f, size_t n) {
         return true;
     }
     if (eq(type, "MMB") || eq(type, "MDA")) {
-        if (is(4, "B")) emit(Field::Pressure, positive(3) * 100000);
-        else if (is(2, "I")) emit(Field::Pressure, positive(1) * 3386.389);
+        double pressure = is(4, "B") ? positive(3) * 100000 : NAN;
+        if (!isfinite(pressure) && is(2, "I")) pressure = positive(1) * 3386.389;
+        emit(Field::Pressure, pressure);
         if (eq(type, "MDA")) {
             if (is(6, "C") && val(5) >= -273.15) emit(Field::OutsideTemperature, val(5) + 273.15);
             if (is(8, "C") && val(7) >= -273.15) emit(Field::SeaTemperature, val(7) + 273.15);
             if (val(9) >= 0 && val(9) <= 100) emit(Field::Humidity, val(9) / 100);
             if (is(12, "C") && val(11) >= -273.15) emit(Field::Dewpoint, val(11) + 273.15);
             if (is(14, "T")) emit(Field::Twd, angle(13));
-            if (is(20, "M")) emit(Field::Tws, positive(19));
-            else if (is(18, "N")) emit(Field::Tws, positive(17) * KNOT);
+            double s = is(20, "M") ? positive(19) : NAN;
+            if (!isfinite(s) && is(18, "N")) s = positive(17) * KNOT;
+            emit(Field::Tws, s);
         }
         return true;
     }
