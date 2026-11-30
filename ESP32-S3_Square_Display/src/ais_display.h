@@ -38,6 +38,8 @@ void ais_display_destroy(int screen_num);
 // Call periodically (every ~5 seconds) from a task or the main loop.
 // server_ip and server_port are the Signal K server connection details.
 void ais_fetch_targets(const char* server_ip, uint16_t server_port);
+void ais_stream_update_position(uint32_t mmsi, double lat, double lon, double cog_deg, double sog_kn);
+void ais_stream_update_name(uint32_t mmsi, const char* name);
 
 #ifdef __cplusplus
 }

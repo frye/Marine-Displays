@@ -17,6 +17,8 @@ bool test_mode = false;
 #include "ui_Settings.h"
 #include "signalk_config.h"
 #include "nmea2000_config.h"
+#include "nmea0183_input.h"
+#include <nmea0183_network.h>
 #include "screen_config_c_api.h"
 #include "network_setup.h"
 #include "gauge_config.h"
@@ -823,7 +825,7 @@ extern "C" void update_needles_for_screen(int screen_num) {
         if (hdg_path.length() == 0) hdg_path = String((int)N2K_HEADING);
         float hdg_deg = get_sensor_value_by_path(hdg_path);
         if (!isnan(hdg_deg)) {
-            compass_display_update(screen_idx, hdg_deg, 0);
+            compass_display_update(screen_idx, hdg_deg, nmea0183::enabled() ? g_n2k_heading_true : 0);
         }
         // BL / BR extra data fields
         auto compass_get_field = [](const String& path, float& val, String& unit, String& desc) {
@@ -897,7 +899,7 @@ extern "C" void update_needles_for_screen(int screen_num) {
     } else if (screen_configs[screen_idx].display_type == DISPLAY_TYPE_AIS) {
         // AIS radar display — N2K targets arrive via PGN handlers;
         // fall back to Signal K REST API when WiFi is connected and N2K is not running.
-        if (!is_nmea2000_running()) {
+        if (!is_nmea2000_running() && !nmea0183::enabled()) {
             String sk_ip = get_signalk_server_ip();
             uint16_t sk_port = get_signalk_server_port();
             ais_fetch_targets(sk_ip.c_str(), sk_port);
@@ -1346,7 +1348,9 @@ void setup() {
     // Start NMEA 2000 CAN bus listener
     Serial.println("Starting NMEA 2000...");
     Serial.flush();
-    enable_nmea2000();
+    if (nmea0183::enabled()) {
+        if (!start_nmea0183_input()) Serial.println("[NMEA0183] Input not started; see Network status");
+    } else enable_nmea2000();
     
     Serial.println("Display initialized with WiFi optimizations.");
     Serial.print("WiFi SSID: ");
@@ -1358,6 +1362,7 @@ void setup() {
 }
 
 void loop() {
+    poll_nmea0183_input();
     wifi_keepalive();
     config_server.handleClient();
     poll_wifi_scan();   // collect background WiFi scan results without blocking

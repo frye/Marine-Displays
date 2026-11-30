@@ -423,6 +423,17 @@ static void route_value(N2kField field, float value) {
     }
 }
 
+void n2k_ingest_value(N2kField field, float value) {
+    if (!isfinite(value)) return;
+    route_value(field, value);
+    String label = n2k_field_label(field);
+    int bracket = label.lastIndexOf(" [");
+    if (bracket > 0) label = label.substring(0, bracket);
+    for (int i = 0; i < TOTAL_PARAMS; ++i)
+        if (n2k_field_from_stored(get_signalk_path_by_index(i)) == field)
+            set_sensor_metadata(i, n2k_field_unit(field), label.c_str());
+}
+
 // ── PGN Handlers ─────────────────────────────────────────────────────
 
 static void handle_engine_rapid(const tN2kMsg& msg) {          // PGN 127488

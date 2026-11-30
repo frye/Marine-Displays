@@ -27,7 +27,7 @@ It features:
 
 ### NMEA 2000 over WiFi
 
-Instead of wiring the display to the CAN bus, it can take the same NMEA 2000 data from a WiFi gateway. In the display's web page go to **Network Setup → NMEA 2000 data source**, choose **WiFi gateway** and enter:
+Instead of wiring the display to the CAN bus, it can take the same NMEA 2000 data from a WiFi gateway. In the display's web page go to **Network Setup → Data source**, choose **WiFi gateway (NMEA2000)** and enter:
 
 - **Gateway format**: YD RAW (Yacht Devices YDWG-02 / YDEN-02), Actisense NGT binary, or SeaSmart `$PCDIN` (Digital Yacht, Chetco and others). Use whatever your gateway is set to send.
 - **Connection**: TCP (the display connects to the gateway's IP address and port) or UDP (the gateway sends to the display on a port).
@@ -36,6 +36,20 @@ Instead of wiring the display to the CAN bus, it can take the same NMEA 2000 dat
 The display and gateway must be on the same WiFi network (your boat's router, or the gateway's own hotspot), set at the top of the same page. One **Save & Reboot** saves both. The display only receives: it never sends anything to the gateway or onto the NMEA 2000 bus. The Network Setup page shows whether it's connected and how many messages it has received. If it shows "unreadable lines", the format setting doesn't match the gateway.
 
 Please report what works (and what doesn't) with your gateway on the [GitHub issues page](https://github.com/Boatingwiththebaileys/Marine-Displays/issues).
+
+### NMEA0183 over TCP/UDP
+
+For plain sentences rather than NMEA2000 gateway frames, select **TCP client
+(NMEA0183)** or **UDP listener (NMEA0183)** in **Network Setup**, then **Save &
+Reboot**. This input replaces CAN/the NMEA2000 gateway while selected.
+
+For a DataHub stream forwarded through a remote service, enter the TCP relay
+hostname (for example `remote.rdsensing.com`) and your assigned remote port.
+The display connects out; it does not create the tunnel. Keep using existing
+display-field selections where the stream supplies equivalent readings.
+
+See [supported sentences, AIS, XDR naming and limitations](../docs/nmea0183.md).
+Keep the repository's `shared` directory alongside this project when building.
 
 ESP32-S3 Square Display
 
