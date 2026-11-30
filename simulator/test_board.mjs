@@ -160,6 +160,26 @@ test('held touches are refreshed on virtual time even without co-simulation cloc
   assert.equal(board.devices.get(0x5d).bytes[0x814e], 0x81);
 });
 
+test('PCF85063 exposes host UTC using the firmware year epoch across New Year', t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 11, 31, 23, 59, 59) });
+  const board = Object.create(Board.prototype);
+  let time = 20000;
+  board.devices = new Map([0x51, 0x5d].map(address =>
+    [address, { bytes: new Uint8Array(65536), pointer: 0 }]));
+  board.emu = { cycles: () => time, cycles_per_us: () => 1,
+    gpio_set_input: () => {}, cosim_service: () => {}, cosim_take_outbound: () => [] };
+  board.lastTouch = -1;
+  const readClock = () => {
+    board.pump();
+    board.transact({ addr: 0x51, write: new Uint8Array([4]), readLen: 0 });
+    return Array.from(board.transact({ addr: 0x51, write: new Uint8Array(), readLen: 7 }));
+  };
+  assert.deepEqual(readClock(), [0x59, 0x59, 0x23, 0x31, 4, 0x12, 0x56]);
+  t.mock.timers.tick(1000);
+  time += 20000;
+  assert.deepEqual(readClock(), [0, 0, 0, 1, 5, 1, 0x57]);
+});
+
 test('RGB DMA decoding joins odd descriptor boundaries and rotates the physical panel', () => {
   const words = new Map([[0x6003f0a8, 5], [0x6003f080, 0x80000]]);
   const pixels = new Uint8Array(480 * 480 * 2);

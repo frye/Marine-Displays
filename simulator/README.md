@@ -79,7 +79,7 @@ To clear NVS settings deliberately, check **Explicitly reset NVS settings** when
 
 ## Limits and checks
 
-The RTC follows host UTC; IMU values are synthetic, not a calibrated motion model. Board models implement the registers used by this firmware, not every feature of each chip. The LCD renderer supports this project's normal 480x480 RGB565 PSRAM DMA configuration. Emulator faults and state-save failures stop execution rather than silently switching to fake readings or a UI mock.
+The RTC follows host UTC, with its BCD year relative to 1970 to match this firmware's PCF85063 driver. IMU values are synthetic, not a calibrated motion model. Board models implement the registers used by this firmware, not every feature of each chip. The LCD renderer supports this project's normal 480x480 RGB565 PSRAM DMA configuration. Emulator faults and state-save failures stop execution rather than silently switching to fake readings or a UI mock.
 
 Instruction emulation is slower than hardware. The first boot, firmware web pages and large asset operations may take longer. HTTP requests and UDP packets arriving before guest WiFi initialization are rejected with a warning; retry HTTP after boot. Radio behavior, display electrical timing, power use and real sensor behavior still need a board. This is a development tool, not a navigation instrument.
 

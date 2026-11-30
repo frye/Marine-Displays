@@ -71,7 +71,8 @@ export class Board {
       this.devices.get(0x51).bytes.set([
         bcd(date.getUTCSeconds()), bcd(date.getUTCMinutes()), bcd(date.getUTCHours()),
         bcd(date.getUTCDate()), date.getUTCDay(), bcd(date.getUTCMonth() + 1),
-        bcd(date.getUTCFullYear() % 100),
+        // RTC_PCF85063.h interprets the year register relative to 1970.
+        bcd((date.getUTCFullYear() - 1970) % 100),
       ], 4);
     }
     this.emu.cosim_service();
