@@ -39,7 +39,7 @@ For UDP, select UDP in the firmware and port **10110**. Send datagrams to the ho
 
 Use this computer's LAN interface address, and permit inbound UDP 10110 in Windows Firewall only on the intended private network. Management and firmware HTTP remain loopback-only. `--udp-port` changes the host port; `--guest-udp-port` changes the destination firmware port. Datagrams over 1472 bytes and full queues are rejected with a logged warning.
 
-Only the configured TCP gateway endpoint is forwarded. Internet access, multicast discovery, OTA downloads and arbitrary outbound UDP are not provided. The normal firmware web server is forwarded to **http://127.0.0.1:18746/**.
+Only the configured TCP endpoint and its DNS name are forwarded. Arbitrary Internet access, multicast discovery, OTA downloads and other outbound UDP are not provided. The normal firmware web server is forwarded to **http://127.0.0.1:18746/**.
 
 For a repeatable local source, run this in another terminal:
 
@@ -48,6 +48,22 @@ For a repeatable local source, run this in another terminal:
 ```
 
 The fixture sends engine instance 0 at **1500 RPM**. The other format options are `actisense` and `seasmart`; use `--transport udp` for datagrams. Match the format and transport in firmware settings. Configure a Number screen to show engine RPM.
+
+### NMEA0183 TCP or UDP
+
+With firmware that supports NMEA0183, the same bridge carries plain sentences without converting them into NMEA2000 frames. For the remote TCP relay, start:
+
+```powershell
+.\simulator\.venv\Scripts\python.exe .\simulator\server.py --gateway-host remote.rdsensing.com --gateway-port 12345
+```
+
+Replace `12345` with your assigned relay port. In the firmware's **Network Setup**, choose **TCP client (NMEA0183)**, enter the same hostname and port, keep the synthetic WiFi credentials, then **Save & Reboot**. Restarting the bridge with these arguments retains the flashed image, settings and SD; do not check the NVS-reset option.
+
+Only the command-line hostname/IP and TCP port are permitted. DNS A queries for that hostname resolve inside the simulator to `192.168.4.1`; the bridge connects that virtual address to the real configured server. AAAA queries receive an empty answer; other hostnames are refused. A literal configured server IPv4 address also works. The existing `192.168.4.1:10110` alias is retained for NMEA2000 firmware.
+
+For **UDP listener (NMEA0183)**, match the firmware port to `--guest-udp-port`, and send sentences to the host's `--udp-port` as above. Use `--format nmea0183` with `fixtures.py` for a deterministic 1500 RPM sentence source over either transport. For a local TCP fixture, start the bridge with its default host/port and enter `192.168.4.1:10110` in the firmware.
+
+See the [firmware's supported sentences and display mappings](../docs/nmea0183.md). The simulator forwards bytes unchanged; unsupported or invalid sentences remain the firmware decoder's responsibility.
 
 ## Firmware changes, touch and storage
 

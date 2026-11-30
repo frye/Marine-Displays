@@ -99,7 +99,7 @@ try {
   const response = await fetch('/api/config');
   if (!response.ok) throw new Error(await response.text());
   const config = await response.json();
-  $('#network').textContent = `V${config.board} board - TCP gateway ${config.gateway}`;
+  $('#network').textContent = `V${config.board} board - allowed NMEA TCP endpoint ${config.gateway}`;
   $('#udp').textContent = `Host UDP listener ${config.udp}; firmware UDP port ${config.guestUdpPort}`;
   $('#settings').href = `http://127.0.0.1:${config.httpPort}/`;
   worker.postMessage({ type: 'load' });

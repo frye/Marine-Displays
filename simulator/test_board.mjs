@@ -50,6 +50,27 @@ test('UDP injection preserves datagram bytes and source endpoint', () => {
   assert.deepEqual(sent, [{ type: 'udp-credit' }]);
 });
 
+test('firmware DNS queries and replies preserve UDP ports without using NMEA packet credits', () => {
+  const query = [123, 45, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+  const bytes = new Uint8Array(13 + query.length);
+  const view = new DataView(bytes.buffer);
+  view.setUint32(0, bytes.length - 4, true);
+  bytes[4] = 4;
+  view.setUint16(5, 53910, true);
+  bytes.set([192, 168, 4, 1], 7);
+  view.setUint16(11, 53, true);
+  bytes.set(query, 13);
+  const sent = [], received = [];
+  const network = new Network({ net_event_drain: () => bytes,
+    net_udp_send: (...args) => received.push(args) }, message => sent.push(message), assert.fail);
+  network.poll();
+  assert.deepEqual(sent, [{ type: 'dns', port: 53910, ip: '192.168.4.1', data: query }]);
+  network.receive({ type: 'dns-result', port: 53910, ip: '192.168.4.1', data: [123, 45, 129, 128] });
+  assert.deepEqual(received, [[53910, new Uint8Array([192, 168, 4, 1]), 53,
+    new Uint8Array([123, 45, 129, 128])]]);
+  assert.equal(sent.length, 1);
+});
+
 test('network input before guest WiFi initialization does not stop firmware boot', () => {
   const sent = [], warnings = [];
   const notReady = () => { throw new Error('the guest has sent no frame yet'); };
@@ -65,8 +86,12 @@ test('network input before guest WiFi initialization does not stop firmware boot
   ]);
   assert.equal(network.pending.size, 0);
   assert.equal(warnings.length, 2);
+  emu.net_tcp_connect = () => 7;
+  emu.net_tcp_opened = () => {};
+  network.receive({ type: 'accept', id: 0x80000002, port: 80 });
+  assert.equal(warnings.at(-1), '');
   emu.net_tcp_connect = () => { throw new Error('unexpected NAT failure'); };
-  assert.throws(() => network.receive({ type: 'accept', id: 0x80000002, port: 80 }), /unexpected NAT failure/);
+  assert.throws(() => network.receive({ type: 'accept', id: 0x80000003, port: 80 }), /unexpected NAT failure/);
 });
 
 test('reset discards queued UDP and releases host packet credits', () => {

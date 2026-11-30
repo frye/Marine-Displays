@@ -10,8 +10,9 @@ def packet(format_name, rpm=RPM):
     payload = bytes([0]) + (rpm * 4).to_bytes(2, "little") + b"\xff\xff\x7f\xff\xff"
     if format_name == "ydraw":
         return ("17:33:21.107 R 09F20001 " + payload.hex(" ").upper() + "\r\n").encode("ascii")
-    if format_name == "seasmart":
-        text = f"PCDIN,01F200,00000000,01,{payload.hex().upper()}"
+    if format_name in ("seasmart", "nmea0183"):
+        text = (f"PCDIN,01F200,00000000,01,{payload.hex().upper()}" if format_name == "seasmart"
+                else f"ECRPM,E,1,{rpm},,A")
         checksum = 0
         for value in text.encode("ascii"):
             checksum ^= value
@@ -44,7 +45,7 @@ async def tcp_client(reader, writer, format_name):
 
 async def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--format", choices=("ydraw", "actisense", "seasmart"), default="ydraw")
+    parser.add_argument("--format", choices=("ydraw", "actisense", "seasmart", "nmea0183"), default="ydraw")
     parser.add_argument("--transport", choices=("tcp", "udp"), default="tcp")
     parser.add_argument("--port", type=int, default=10110)
     args = parser.parse_args()

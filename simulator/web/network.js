@@ -8,7 +8,15 @@ export class Network {
     this.guestToHost = new Map();
     this.pending = new Map();
     this.pendingUdp = [];
+    this.waitingForNetwork = false;
     this.traffic = { fromHost: 0, fromFirmware: 0, accepts: 0, udp: 0, resets: 0 };
+  }
+
+  ready() {
+    if (this.waitingForNetwork) {
+      this.waitingForNetwork = false;
+      this.warn('');
+    }
   }
 
   receive(message) {
@@ -21,6 +29,7 @@ export class Network {
       } catch (error) {
         if (String(error?.message ?? error) !== 'the guest has sent no frame yet') throw error;
         this.send({ type: 'close', id: message.id, abort: true });
+        this.waitingForNetwork = true;
         this.warn('Firmware network is not ready; retry HTTP after boot.');
         return;
       }
@@ -29,7 +38,11 @@ export class Network {
       // Incoming flows also hold firmware output until the host is ready.
       this.emu.net_tcp_opened(guest, true);
       this.traffic.accepts++;
-    } else if (message.type === 'opened') this.emu.net_tcp_opened(id, message.ok);
+      this.ready();
+    } else if (message.type === 'opened') {
+      this.emu.net_tcp_opened(id, message.ok);
+      if (message.ok) this.ready();
+    }
     else if (message.type === 'data') {
       if (!this.pending.has(id)) this.pending.set(id, []);
       this.pending.get(id).push({ bytes: new Uint8Array(message.data), offset: 0, host: message.id });
@@ -44,7 +57,14 @@ export class Network {
     }
     else if (message.type === 'udp') {
       this.pendingUdp.push(message);
-    } else if (message.type === 'error') this.warn(message.message);
+    } else if (message.type === 'dns-result') {
+      this.emu.net_udp_send(message.port, new Uint8Array(message.ip.split('.').map(Number)),
+        53, new Uint8Array(message.data));
+      this.ready();
+    } else if (message.type === 'error') {
+      this.waitingForNetwork = false;
+      this.warn(message.message);
+    }
     else throw new Error('Unknown bridge response');
   }
 
@@ -55,8 +75,10 @@ export class Network {
         this.emu.net_udp_send(message.port, new Uint8Array(message.ip.split('.').map(Number)),
           message.sourcePort, new Uint8Array(message.data));
         this.traffic.udp++;
+        this.ready();
       } catch (error) {
         if (String(error?.message ?? error) !== 'the guest has sent no frame yet') throw error;
+        this.waitingForNetwork = true;
         this.warn('Dropping UDP packet: firmware network is not ready yet.');
       }
       this.send({ type: 'udp-credit' });
@@ -110,8 +132,13 @@ export class Network {
             this.pending.delete(guest);
           }
         }
+      } else if (type === 4 && view.getUint16(11, true) === 53) {
+        this.send({ type: 'dns', port: view.getUint16(5, true),
+          ip: Array.from(bytes.subarray(offset + 7, offset + 11)).join('.'),
+          data: Array.from(bytes.subarray(offset + 13, offset + 4 + size)) });
       } else {
-        this.warn('Outbound UDP is not forwarded; this simulator receives NMEA only.');
+        this.waitingForNetwork = false;
+        this.warn('Outbound UDP other than configured-host DNS is not forwarded.');
       }
       offset += size + 4;
     }

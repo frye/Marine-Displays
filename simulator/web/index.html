@@ -17,7 +17,7 @@
 </section>
 <aside>
   <h2>Network</h2><p id="network"></p><p id="traffic"></p>
-  <p>In firmware Network Setup, keep gateway TCP host <code>192.168.4.1</code> and port <code>10110</code>, or choose UDP on the guest port below. Choose YD RAW, Actisense or SeaSmart to match the sender.</p>
+  <p>In firmware Network Setup, choose WiFi gateway (NMEA2000), TCP client (NMEA0183), or UDP listener (NMEA0183). TCP can use the configured server hostname/IP and port; <code>192.168.4.1:10110</code> remains an alias for that server. UDP uses the guest port below.</p>
   <p id="udp"></p><p id="warning" role="alert"></p>
   <h2>Firmware and storage</h2>
   <label>Normal merged firmware (.bin)<input id="firmware" type="file" accept=".bin"></label>

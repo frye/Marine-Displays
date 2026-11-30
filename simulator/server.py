@@ -4,6 +4,8 @@ import asyncio
 import ipaddress
 import json
 import logging
+import socket
+import struct
 from pathlib import Path
 
 from aiohttp import WSMsgType, web
@@ -14,6 +16,41 @@ ROOT = Path(__file__).resolve().parent
 LOG = logging.getLogger("marine-simulator")
 MAX_QUEUE = 256 * 1024
 MAX_TCP_INPUT = 16 * 1024 * 1024
+
+
+def dns_reply(query, allowed_host):
+    if not 12 <= len(query) <= 512:
+        raise ValueError("Invalid DNS query size")
+    transaction, flags, questions, _, _, _ = struct.unpack_from("!6H", query)
+    if flags & 0xF800 or questions != 1:
+        raise ValueError("Expected one standard DNS question")
+    labels = []
+    end = 12
+    while True:
+        if end >= len(query):
+            raise ValueError("Truncated DNS name")
+        length = query[end]
+        end += 1
+        if length == 0:
+            break
+        if length > 63 or end + length > len(query):
+            raise ValueError("Invalid DNS label")
+        labels.append(query[end:end + length].decode("ascii"))
+        end += length
+    if end + 4 > len(query):
+        raise ValueError("Truncated DNS question")
+    kind, category = struct.unpack_from("!HH", query, end)
+    end += 4
+    name = ".".join(labels).casefold()
+    refused = name != allowed_host.rstrip(".").casefold()
+    code = 5 if refused else (0 if category == 1 and kind in (1, 28) else 4)
+    address = not code and kind == 1
+    reply = struct.pack("!6H", transaction, 0x8080 | (flags & 0x0100) | code,
+                        1, int(address), 0, 0) + query[12:end]
+    if address:
+        # Resolve the selected host to the bridge, which opens the real endpoint.
+        reply += b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + bytes([192, 168, 4, 1])
+    return reply
 
 
 class Bridge:
@@ -94,12 +131,22 @@ class Bridge:
             await self.send({"type": "data", "id": flow, "data": list(data)})
         await self.send({"type": "close", "id": flow, "abort": False})
 
+    async def allowed_target(self, ip, port):
+        if ip == "192.168.4.1" and port in (10110, self.args.gateway_port):
+            return True
+        if port != self.args.gateway_port:
+            return False
+        ipaddress.IPv4Address(ip)
+        if ip == self.args.gateway_host:
+            return True
+        async with asyncio.timeout(5):
+            addresses = await asyncio.get_running_loop().getaddrinfo(
+                self.args.gateway_host, self.args.gateway_port, family=socket.AF_INET,
+                type=socket.SOCK_STREAM)
+        return any(ip == address[4][0] for address in addresses)
+
     async def connect(self, message):
         flow = message["id"]
-        if message.get("ip") != "192.168.4.1" or message.get("port") != 10110:
-            await self.send({"type": "opened", "id": flow, "ok": False})
-            await self.send({"type": "error", "message": "Only the configured NMEA gateway endpoint is allowed"})
-            return
         if len(self.flows) + len(self.connecting) >= 16:
             await self.send({"type": "opened", "id": flow, "ok": False})
             await self.send({"type": "error", "message": "Too many open TCP flows"})
@@ -108,6 +155,10 @@ class Bridge:
         opened = False
         self.connecting.add(flow)
         try:
+            if not await self.allowed_target(message.get("ip"), message.get("port")):
+                await self.send({"type": "opened", "id": flow, "ok": False})
+                await self.send({"type": "error", "message": "Only the configured NMEA endpoint is allowed"})
+                return
             async with asyncio.timeout(5):
                 reader, writer = await asyncio.open_connection(self.args.gateway_host, self.args.gateway_port)
             self.flows[flow] = writer
@@ -186,6 +237,12 @@ class Bridge:
                     if self.udp is None or self.udp.pending <= 0:
                         raise ValueError("Unexpected UDP credit")
                     self.udp.pending -= 1
+                elif kind == "dns":
+                    reply = dns_reply(bytes(message["data"]), self.args.gateway_host)
+                    if reply[3] & 15:
+                        LOG.warning("DNS query refused or unsupported: only the configured NMEA hostname is available")
+                    await self.send({"type": "dns-result", "port": message["port"],
+                                     "ip": message["ip"], "data": list(reply)})
                 else:
                     raise ValueError(f"Unknown network event: {kind}")
         except (ValueError, KeyError, TypeError, ConnectionError, OSError, TimeoutError) as error:
@@ -358,8 +415,8 @@ def main():
     parser.add_argument("--board", choices=(3, 4), type=int, default=3)
     parser.add_argument("--port", type=int, default=18745)
     parser.add_argument("--http-port", type=int, default=18746)
-    parser.add_argument("--gateway-host", default="127.0.0.1")
-    parser.add_argument("--gateway-port", type=int, default=10110)
+    parser.add_argument("--gateway-host", default="127.0.0.1", help="Allowed NMEA TCP hostname or IPv4 address")
+    parser.add_argument("--gateway-port", type=int, default=10110, help="Allowed NMEA TCP server port")
     parser.add_argument("--udp-bind", default="127.0.0.1")
     parser.add_argument("--udp-port", type=int, default=10110)
     parser.add_argument("--guest-udp-port", type=int, default=10110)

@@ -10,6 +10,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 import images
 import server
+from fixtures import packet
 
 
 def image():
@@ -83,6 +84,57 @@ class ImageTests(unittest.TestCase):
 
 
 class NetworkTests(unittest.IsolatedAsyncioTestCase):
+    async def test_configured_hostname_ipv4_and_port_work_without_opening_other_endpoints(self):
+        payload = packet("nmea0183")
+
+        async def gateway(reader, writer):
+            writer.write(payload)
+            await writer.drain()
+            writer.close()
+
+        endpoint = await asyncio.start_server(gateway, "127.0.0.1", 0)
+        port = endpoint.sockets[0].getsockname()[1]
+        bridge = server.Bridge(argparse.Namespace(gateway_host="localhost", gateway_port=port))
+        messages = []
+        async def send(message):
+            messages.append(message)
+        bridge.send = send
+        try:
+            await bridge.connect({"id": 1, "ip": "127.0.0.1", "port": port})
+            self.assertTrue(messages[0]["ok"])
+            self.assertEqual(bytes(messages[1]["data"]), payload)
+            self.assertTrue(await bridge.allowed_target("192.168.4.1", port))
+            self.assertFalse(await bridge.allowed_target("203.0.113.1", port))
+            self.assertFalse(await bridge.allowed_target("127.0.0.1", 80))
+        finally:
+            endpoint.close()
+            await endpoint.wait_closed()
+
+    async def test_dns_bridge_answers_only_the_configured_hostname(self):
+        bridge = server.Bridge(argparse.Namespace(
+            port=18745, gateway_host="remote.example.test", gateway_port=12345))
+        app = server.web.Application()
+        app.router.add_get("/bridge", bridge.websocket)
+        name = b"\x06remote\x07example\x04test\0"
+        question = struct.pack("!6H", 123, 0x0100, 1, 0, 0, 0) + name + struct.pack("!HH", 1, 1)
+        async with TestClient(TestServer(app)) as client:
+            async with client.ws_connect("/bridge", headers={"Origin": "http://127.0.0.1:18745"}) as ws:
+                await ws.send_json({"type": "dns", "port": 53910, "ip": "192.168.4.1", "data": list(question)})
+                message = await asyncio.wait_for(ws.receive_json(), 2)
+                self.assertEqual((message["type"], message["port"], message["ip"]),
+                                 ("dns-result", 53910, "192.168.4.1"))
+                answer = bytes(message["data"])
+                self.assertEqual(struct.unpack_from("!6H", answer), (123, 0x8180, 1, 1, 0, 0))
+                self.assertEqual(answer[12:len(question)], question[12:])
+                self.assertEqual(answer[-4:], bytes([192, 168, 4, 1]))
+        refused = server.dns_reply(question, "other.example.test")
+        self.assertEqual(refused[3] & 15, 5)
+        ipv6 = server.dns_reply(question[:-4] + struct.pack("!HH", 28, 1), "REMOTE.EXAMPLE.TEST.")
+        self.assertEqual(struct.unpack_from("!6H", ipv6)[1:4], (0x8180, 1, 0))
+        for malformed in (b"", question[:15], question[:12] + b"\xc0\x0c", question[:-1]):
+            with self.assertRaises(ValueError):
+                server.dns_reply(malformed, "remote.example.test")
+
     async def test_host_input_waits_for_credit_and_rejects_unbounded_nat_input(self):
         bridge = server.Bridge(argparse.Namespace())
         reader = asyncio.StreamReader()
