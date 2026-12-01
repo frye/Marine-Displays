@@ -19,7 +19,7 @@ It features:
 - Graph display with the option for an additional data source & data retained while device is powered
 - Navigation Display with heading & Dual data fields
 - Position and Time display
-- AIS Radar display, with ranges from 0.1 to 20 NM including 0.25 NM
+- AIS Radar display, with ranges from 0.1 to 20 NM including 0.25 NM. Vessels are blue when stationary, green when moving faster than 0.2 kn and orange when lost. Tap the "i" button in the bottom-right corner, or tap a vessel, to open the vessel info box: the selected vessel is bracketed in yellow, ◀ ▶ step through vessels nearest first, and the card shows name, range, bearing, SOG, COG, CPA, TCPA and n/N. × closes it again.
 - Dimming with night mode, display sleep options
 - Unit conversions
 - OTA updates
@@ -67,7 +67,7 @@ Build and upload instructions:
 1. Install PlatformIO and required toolchains.
 2. Open the project root and run `pio run` then `pio run --target upload`.
 
-From the repository root, compile `tools\test_ais_range.cpp` with `ESP32-S3_Square_Display-NMEA\src` on the include path and run the resulting executable to check the AIS range settings.
+From the repository root, compile `tools\test_ais_range.cpp` with `ESP32-S3_Square_Display-NMEA\src` on the include path and run the resulting executable to check the AIS range settings. `tools\test_ais_select.cpp` is built the same way and checks the vessel info box selection, stepping, tap hit-testing and CPA/TCPA.
 
 ### Checking display refresh
 
