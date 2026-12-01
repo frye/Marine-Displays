@@ -69,6 +69,34 @@ Build and upload instructions:
 
 From the repository root, compile `tools\test_ais_range.cpp` with `ESP32-S3_Square_Display-NMEA\src` on the include path and run the resulting executable to check the AIS range settings.
 
+### Checking display refresh
+
+AIS and Anchor Watch batch sensor-driven visual updates at most every 200 ms.
+Unchanged maps and labels are left alone; SOG-only changes update the AIS label,
+not the radar canvas. Anchor alarm checks and track sampling still run before
+the repaint gate. Target reports retain their slower, one-second redraw limit.
+
+The existing `ENABLE_RGB_DIAG` build flag enables serial `[DISPLAY]` reports
+every five seconds. They show AIS/anchor map render counts and elapsed render
+microseconds, flushed pixels/bytes, maximum flush/LVGL-handler duration, frame
+completion gaps, and free/minimum/largest-block internal RAM plus free PSRAM.
+Render counts/totals and flush traffic cover the reporting interval; flush and
+frame-gap maxima cover the run. These are not CPU-utilization or DMA-underrun
+measurements. The SDK scans one framebuffer; adding an LVGL draw buffer would
+not make scanout double-buffered.
+
+For comparison, record the same input before and after the change: stationary
+AIS, target bursts, heading/position changes, and Anchor Watch with a populated
+track. Check GPS loss/recovery, anchor controls, alarms and screen switching.
+Watch each affected screen for ten minutes and compare position, compass and
+wind too. Use an app-only update that preserves settings and SD assets.
+The simulator can check UI behavior, but only the physical display can confirm
+that the horizontal nudge/flicker is gone.
+
+The repaint-policy host check is `tools\test_display_refresh.cpp`, with the same
+include path as the AIS range check. SDK upgrades and panel timing changes are
+not part of this rendering change.
+
 See the main project root for full source code and assets.
 
 Use an SD card for your icons and images. Store icons and PNGs (ideally monochrome images) so you can recolor them in the UI. Convert larger background images to `.bin` files. There is a conversion script in the project to help with this.

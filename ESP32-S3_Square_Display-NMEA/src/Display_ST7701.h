@@ -44,7 +44,7 @@
 #define ESP_PANEL_LCD_RGB_PCLK_ACTIVE_NEG         (0)     // 0: rising edge. Falling edge (1) gave coloured fringes on text/logo edges
 #define ESP_PANEL_LCD_RGB_DATA_WIDTH              (16)
 #define ESP_PANEL_LCD_RGB_PIXEL_BITS              (16)    // 24 | 18 | 16 (using RGB666 (0x60) to match Arduino demo)
-#define ESP_PANEL_LCD_RGB_FRAME_BUF_NUM           (2)     // Double buffering - display one while writing to other
+#define ESP_PANEL_LCD_RGB_FRAME_BUF_NUM           (1)   // This SDK allocates one scanout framebuffer
 #define ESP_PANEL_LCD_BOUNCE_BUF_SIZE             (0)   // No bounce buffer - use framebuffer directly (zero-copy mode)
 
 
@@ -78,7 +78,7 @@
 
 extern uint8_t LCD_Backlight;
 extern esp_lcd_panel_handle_t panel_handle;
-bool example_on_vsync_event(esp_lcd_panel_handle_t panel, const esp_lcd_rgb_panel_event_data_t *event_data, void *user_data);
+bool example_on_vsync_event(esp_lcd_panel_handle_t panel, esp_lcd_rgb_panel_event_data_t *event_data, void *user_data);
 uint32_t get_vsync_count();
 uint32_t get_vsync_max_gap_us();
 void reset_vsync_stats();

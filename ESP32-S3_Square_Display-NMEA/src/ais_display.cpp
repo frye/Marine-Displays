@@ -1,6 +1,9 @@
 #include "psram_alloc.h"
 #include "ais_display.h"
 #include "ais_targets.h"
+#include "display_refresh.h"
+#include "canvas_render.h"
+#include "LVGL_Driver.h"
 #include "signalk_config.h"
 #include "ui.h"
 #include "screen_config_c_api.h"
@@ -11,6 +14,7 @@
 #include <ArduinoJson.h>
 #include <freertos/semphr.h>
 #include <esp_heap_caps.h>
+#include <algorithm>
 
 // ─── PSRAM JSON allocator (matches signalk_config.cpp pattern) ───────────────
 struct PsramAllocatorAis {
@@ -54,9 +58,10 @@ static lv_obj_t*   a_tgt_lbl[NUM_SCREENS]   = {};
 
 // ─── Redraw rate-limit state (module scope so create() can reset them) ────────
 static unsigned long a_last_redraw[NUM_SCREENS]    = {};
-static float         a_prev_cog[NUM_SCREENS]       = {NAN,NAN,NAN,NAN,NAN};
-static float         a_prev_sog[NUM_SCREENS]       = {NAN,NAN,NAN,NAN,NAN};
+static display_refresh::Gate a_visual_gate[NUM_SCREENS];
+static display_refresh::AisPlot a_prev_plot[NUM_SCREENS] = {};
 static uint32_t      a_prev_revision[NUM_SCREENS]  = {};
+static int           a_prev_lost_count[NUM_SCREENS] = {};
 static bool          a_force_redraw[NUM_SCREENS]   = {};
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -103,7 +108,7 @@ static void canvas_line(lv_obj_t* canvas, int x0, int y0, int x1, int y1, lv_col
     int err = dx + dy;
     for (;;) {
         if (x0 >= 0 && x0 < 480 && y0 >= 0 && y0 < 480)
-            lv_canvas_set_px_color(canvas, x0, y0, col);
+            canvas_plot_pixel(canvas, x0, y0, col);
         if (x0 == x1 && y0 == y1) break;
         int e2 = 2 * err;
         if (e2 >= dy) { err += dy; x0 += sx; }
@@ -119,7 +124,7 @@ static void canvas_circle(lv_obj_t* canvas, int cx, int cy, int radius, lv_color
         int px = cx + (int)(radius * cosf(a));
         int py = cy + (int)(radius * sinf(a));
         if (px >= 0 && px < 480 && py >= 0 && py < 480)
-            lv_canvas_set_px_color(canvas, px, py, col);
+            canvas_plot_pixel(canvas, px, py, col);
     }
 }
 
@@ -207,8 +212,7 @@ void ais_display_create(int n) {
     // Force a full redraw on the next update call — prevents rings from
     // staying missing after a destroy+create cycle (visual apply after save).
     a_last_redraw[n]    = 0;
-    a_prev_cog[n]       = NAN;
-    a_prev_sog[n]       = NAN;
+    a_visual_gate[n]    = {};
     a_force_redraw[n]   = true;
 
     Serial.printf("[AIS] Display created on screen %d\n", n);
@@ -220,26 +224,41 @@ void ais_display_update(int n, float own_lat, float own_lon,
     if (n < 0 || n >= NUM_SCREENS) return;
     if (!a_canvas[n] || !a_cbuf[n]) return;
 
-    // Rate-limit canvas redraws. Own-ship changes redraw at once; target
-    // updates arrive several times a second, so they redraw at most every
-    // second, and a periodic redraw picks up lost/expired transitions.
-    // NOTE: a_last_redraw / a_prev_* are module-scope so ais_display_create()
-    // can reset them to force a redraw after a destroy+create cycle.
-    bool own_changed = (isnan(own_cog) != isnan(a_prev_cog[n]))
-                     || (!isnan(own_cog) && fabsf(own_cog - a_prev_cog[n]) > 0.5f)
-                     || (isnan(own_sog) != isnan(a_prev_sog[n]))
-                     || (!isnan(own_sog) && fabsf(own_sog - a_prev_sog[n]) > 0.05f);
+    uint32_t now = millis();
+    if (!a_visual_gate[n].due(now)) return;
+    a_visual_gate[n].commit(now);
+
+    char nav_text[24];
+    snprintf(nav_text, sizeof(nav_text), isnan(own_sog) ? "SOG ---" : "SOG %.1f kn", own_sog);
+    canvas_label_if_changed(a_sog_lbl[n], nav_text);
+    if (isnan(own_cog)) snprintf(nav_text, sizeof(nav_text), "COG ---");
+    else snprintf(nav_text, sizeof(nav_text), "COG %03.0f\xc2\xb0", own_cog);
+    canvas_label_if_changed(a_cog_lbl[n], nav_text);
+
+    float ref_hdg = isnan(own_hdg) ? own_cog : own_hdg;
+    display_refresh::AisPlot plot = {
+        own_lat, own_lon, ref_hdg, screen_configs[n].graph_time_range
+    };
+    bool own_changed = plot.differs(a_prev_plot[n]);
+
     // Snapshot targets first. If the lock is busy, keep the previous frame
     // and try again on the next call instead of drawing an empty radar.
     if (!g_ais_mutex || !xSemaphoreTake(g_ais_mutex, pdMS_TO_TICKS(20))) return;
-    unsigned long now = millis();
+    now = millis();
+    g_ais_store.prune(now);
     unsigned long since = now - a_last_redraw[n];
-    bool targets_changed = g_ais_store.revision() != a_prev_revision[n];
-    if (!a_force_redraw[n] && !own_changed && !(targets_changed && since >= 1000) && since < 2000) {
+    int lost_count = 0;
+    for (size_t t = 0; t < g_ais_store.capacity(); ++t) {
+        const ais::Target& target = g_ais_store.at(t);
+        if (target.has_position && g_ais_store.state(target, now) == ais::State::Lost)
+            ++lost_count;
+    }
+    bool targets_changed = g_ais_store.revision() != a_prev_revision[n]
+                        || lost_count != a_prev_lost_count[n];
+    if (!a_force_redraw[n] && !own_changed && !(targets_changed && since >= 1000)) {
         xSemaphoreGive(g_ais_mutex);
         return;
     }
-    g_ais_store.prune(now);
     uint32_t revision = g_ais_store.revision();
     int draw_count = 0;
     for (size_t t = 0; t < g_ais_store.capacity() && g_ais_draw; t++) {
@@ -256,18 +275,19 @@ void ais_display_update(int n, float own_lat, float own_lon,
     xSemaphoreGive(g_ais_mutex);
 
     a_last_redraw[n]    = now;
-    a_prev_cog[n]       = own_cog;
-    a_prev_sog[n]       = own_sog;
+    a_prev_plot[n]      = plot;
     a_prev_revision[n]  = revision;
+    a_prev_lost_count[n] = lost_count;
     a_force_redraw[n]   = false;
 
+    uint32_t render_start = (uint32_t)esp_timer_get_time();
     // Range from config (repurpose graph_time_range field)
     const AisRangePreset* range = ais_range_preset(screen_configs[n].graph_time_range);
     float range_m = range->nautical_miles * AIS_NM_TO_METRES;
 
     lv_color_t bg_col = parse_color(screen_configs[n].number_bg_color[0]
                                      ? screen_configs[n].number_bg_color : "#001020");
-    lv_canvas_fill_bg(a_canvas[n], bg_col, LV_OPA_COVER);
+    std::fill_n(a_cbuf[n], 480 * 480, bg_col);
 
     // ── Range rings (per-range count for clean round intervals) ──────────────
     int n_rings = range->ring_count;
@@ -281,15 +301,14 @@ void ais_display_update(int n, float own_lat, float own_lon,
     lv_color_t xhair_col = lv_color_make(30, 60, 30);
     for (int i = DISPLAY_CY - PLOT_RADIUS; i <= DISPLAY_CY + PLOT_RADIUS; i++) {
         if (i >= 0 && i < 480)
-            lv_canvas_set_px_color(a_canvas[n], DISPLAY_CX, i, xhair_col);
+            canvas_plot_pixel(a_canvas[n], DISPLAY_CX, i, xhair_col);
     }
     for (int i = DISPLAY_CX - PLOT_RADIUS; i <= DISPLAY_CX + PLOT_RADIUS; i++) {
         if (i >= 0 && i < 480)
-            lv_canvas_set_px_color(a_canvas[n], i, DISPLAY_CY, xhair_col);
+            canvas_plot_pixel(a_canvas[n], i, DISPLAY_CY, xhair_col);
     }
 
     // ── North indicator ("N" drawn on canvas, rotated by heading for head-up) ──
-    float ref_hdg = isnan(own_hdg) ? own_cog : own_hdg; // prefer heading, fall back to COG
     float north_angle = isnan(ref_hdg) ? 0.0f : -ref_hdg;
     float na_rad = north_angle * DEG_TO_RAD;
     int nx = DISPLAY_CX + (int)((PLOT_RADIUS + 12) * sinf(na_rad));
@@ -315,7 +334,7 @@ void ais_display_update(int n, float own_lat, float own_lon,
             int px = DISPLAY_CX + dx;
             if (px >= 0 && px < 480) {
                 if (abs(dx) == half_w || dy == -OWN_SHIP_SIZE || dy == OWN_SHIP_SIZE)
-                    lv_canvas_set_px_color(a_canvas[n], px, py, own_col);
+                    canvas_plot_pixel(a_canvas[n], px, py, own_col);
             }
         }
     }
@@ -371,28 +390,16 @@ void ais_display_update(int n, float own_lat, float own_lon,
 
     // ── Update info labels ───────────────────────────────────────────────────
     if (a_range_lbl[n]) {
-        lv_label_set_text(a_range_lbl[n], range->label);
-    }
-    if (a_sog_lbl[n]) {
-        char buf[24];
-        snprintf(buf, sizeof(buf), isnan(own_sog) ? "SOG ---" : "SOG %.1f kn", own_sog);
-        lv_label_set_text(a_sog_lbl[n], buf);
-    }
-    if (a_cog_lbl[n]) {
-        char buf[24];
-        if (isnan(own_cog))
-            snprintf(buf, sizeof(buf), "COG ---");
-        else
-            snprintf(buf, sizeof(buf), "COG %03.0f\xc2\xb0", own_cog);
-        lv_label_set_text(a_cog_lbl[n], buf);
+        canvas_label_if_changed(a_range_lbl[n], range->label);
     }
     if (a_tgt_lbl[n]) {
         char buf[16];
         snprintf(buf, sizeof(buf), "TGT: %d", visible_count);
-        lv_label_set_text(a_tgt_lbl[n], buf);
+        canvas_label_if_changed(a_tgt_lbl[n], buf);
     }
 
     lv_obj_invalidate(a_canvas[n]);
+    Lvgl_RecordRender(true, (uint32_t)esp_timer_get_time() - render_start);
 }
 
 // ─── Public: Destroy ─────────────────────────────────────────────────────────
