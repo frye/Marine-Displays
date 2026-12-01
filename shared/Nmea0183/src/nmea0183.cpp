@@ -162,6 +162,7 @@ static bool coordinate(const char* text, const char* hemi, bool lat, double& res
 }
 
 void Decoder::reset() {
+    sink_.ais_reset();
     length_ = 0;
     collecting_ = false;
     for (auto& a : assemblies_) a = Assembly();
@@ -582,6 +583,7 @@ bool Decoder::ais_payload(const char* payload, size_t size, unsigned fill, bool 
         unsigned s = get(sog, 10), c = get(cog, 12);
         report.sog = s == 1023 ? NAN : s / 10.0;
         report.cog = c >= 3600 ? NAN : c / 10.0;
+        report.second = (uint8_t)get(type <= 3 ? 137 : 133, 6);
     }
     if (name) {
         static const char alphabet[] = "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_ !\"#$%&'()*+,-./0123456789:;<=>?";

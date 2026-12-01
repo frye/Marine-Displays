@@ -66,6 +66,26 @@ static void test_ais_plot_changes() {
     assert(next.differs(previous));
 }
 
+static void test_own_velocity_changes() {
+    OwnVelocity previous = {359.9f, 5.0f};
+    OwnVelocity next = previous;
+    assert(!next.differs(previous));
+    next.cog = 0.1f;
+    assert(!next.differs(previous));
+    next.cog = 10.0f;
+    assert(next.differs(previous));
+    next = previous;
+    next.sog = 5.1f;
+    assert(next.differs(previous));
+    next = previous;
+    next.sog = NAN;  // own SOG times out: CPA/TCPA must go to "--"
+    assert(next.differs(previous));
+    previous.sog = NAN;
+    assert(!next.differs(previous));
+    next.cog = NAN;
+    assert(next.differs(previous));
+}
+
 struct Item {
     dirty_rects::Rect rect;
     int id;
@@ -149,6 +169,7 @@ int main() {
     test_bursts_use_latest_position();
     test_deadline_wrap_and_recreation();
     test_ais_plot_changes();
+    test_own_velocity_changes();
     test_anchor_map_changes();
     test_unchanged_items_repaint_nothing();
     test_moved_item_dirties_old_and_new();

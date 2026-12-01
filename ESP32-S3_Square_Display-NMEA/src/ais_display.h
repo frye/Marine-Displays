@@ -37,6 +37,10 @@ void ais_fetch_targets(const char* server_ip, uint16_t server_port);
 // mmsi: MMSI number, lat/lon in degrees, cog in degrees true, sog in knots.
 void ais_n2k_update_position(uint32_t mmsi, double lat, double lon,
                              double cog_deg, double sog_kn);
+// AIS UTC second helps reject identifiable duplicate position deliveries.
+void ais_update_position_report(uint32_t mmsi, double lat, double lon,
+                               double cog_deg, double sog_kn, uint8_t second);
+void ais_reset_stream_motion();
 
 // Update the name of an existing AIS target (from PGN 129794 / 129809).
 void ais_n2k_update_name(uint32_t mmsi, const char* name);

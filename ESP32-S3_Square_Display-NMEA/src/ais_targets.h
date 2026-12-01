@@ -13,6 +13,16 @@ namespace ais {
 constexpr uint32_t LOST_AFTER_MS   = 6UL * 60UL * 1000UL;
 constexpr uint32_t REMOVE_AFTER_MS = 10UL * 60UL * 1000UL;
 
+enum class Motion : uint8_t { Unconfirmed, Unknown, Stationary, Moving };
+constexpr float MOVING_ABOVE_KN = 0.3f;
+constexpr float STATIONARY_MAX_KN = 0.2f;
+constexpr float IMMEDIATE_MOVING_ABOVE_KN = 0.5f;
+
+// Signal K uses RFC3339 timestamps and SI speeds, regardless of display units.
+uint64_t observation_time_ms(const char* timestamp); // 0 if unavailable/invalid
+float speed_knots(float metres_per_second);
+const char* motion_label(Motion motion);
+
 struct Target {
     uint32_t mmsi;          // 0 = free slot
     uint32_t position_ms;   // time of the last position report
@@ -23,6 +33,16 @@ struct Target {
     bool  has_position;
     bool  snapshot;         // Signal K controls the lifetime of snapshot entries
     char  name[21];
+    Motion motion;
+    Motion candidate;
+    uint8_t confirmations;
+    uint8_t report_second;  // 60 = unavailable
+    bool has_speed_time;
+    uint32_t speed_ms;      // local time of the last fresh speed observation
+    uint64_t speed_timestamp; // Signal K source time, not poll time
+    char snapshot_key[128]; // full identity, never truncated
+    char speed_source[96];
+    bool snapshot_seen;
 };
 
 enum class State { Active, Lost, Expired };
@@ -37,7 +57,15 @@ public:
     // first, then the target furthest from own ship. If the
     // new target is itself the furthest, it is dropped. Returns false if dropped.
     bool update_position(uint32_t mmsi, float lat, float lon, float cog, float sog,
-                         uint32_t now, float own_lat, float own_lon, bool snapshot = false);
+                         uint32_t now, float own_lat, float own_lon, bool snapshot = false,
+                         uint8_t report_second = 60);
+
+    void begin_snapshot();
+    bool update_snapshot(const char* key, float lat, float lon, float cog, float sog,
+                         uint64_t speed_timestamp, const char* speed_source, uint32_t now,
+                         float own_lat, float own_lon, const char* name);
+    void end_snapshot();
+    void reset_stream_motion();
 
     // Store a name. A name for an unknown vessel never displaces a target
     // that has a position.
@@ -60,10 +88,13 @@ private:
     Target* oldest_without_position();
     bool expired(const Target& t, uint32_t now) const;
     void reset(Target& t, uint32_t mmsi);
+    void observe_speed(Target& t, float sog, uint32_t now);
+    void reset_motion(Target& t);
 
     Target* slots_;
     size_t  capacity_;
     uint32_t revision_ = 0;
+    uint32_t snapshot_id_ = 1000000000UL;
 };
 
 }  // namespace ais
