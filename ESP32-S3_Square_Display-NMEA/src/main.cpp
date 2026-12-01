@@ -38,6 +38,7 @@ bool test_mode = false;
 #include "unit_convert.h"
 #include "version.h"
 #include "RTC_PCF85063.h"
+#include "gps_navigation.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -894,7 +895,8 @@ extern "C" void update_needles_for_screen(int screen_num) {
         }
         anchor_display_update(screen_idx,
             (float)g_nav_latitude, (float)g_nav_longitude,
-            own_cog_deg, own_sog_ms, depth_m);
+            own_cog_deg, own_sog_ms, depth_m, gps_navigation_waiting_fallback());
+        anchor_display_gps_warning(screen_idx, gps_navigation_warning());
         return;
     } else if (screen_configs[screen_idx].display_type == DISPLAY_TYPE_AIS) {
         // AIS radar display — N2K targets arrive via PGN handlers;
@@ -1325,6 +1327,7 @@ void setup() {
     
     // Initialize sensor mutex for thread-safe access
     init_sensor_mutex();
+    gps_navigation_start();
     
     // Enable WiFi with optimizations
     Serial.println("Starting WiFi setup...");
@@ -1362,6 +1365,7 @@ void setup() {
 }
 
 void loop() {
+    gps_navigation_poll();
     poll_nmea0183_input();
     wifi_keepalive();
     config_server.handleClient();

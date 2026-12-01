@@ -62,6 +62,10 @@ display-field selections where the stream supplies equivalent readings.
 See [supported sentences, AIS, XDR naming and limitations](../docs/nmea0183.md).
 Keep the repository's `shared` directory alongside this project when building.
 
+For V4 local GPS hardware and bench checks, see the
+[local GPS integration plan](../docs/local-gps.md). The hardware is untested;
+confirm support in the installed firmware.
+
 ESP32-S3 Square Display
 
 The hardware used (Supports V3 & V4 boards):

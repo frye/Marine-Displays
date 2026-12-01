@@ -13,6 +13,7 @@
 #include "ais_display.h"            // ais_n2k_update_position/name
 #include "NMEA2000_esp32_twai.h"  // Our local TWAI driver for ESP32-S3
 #include "n2k_gateway.h"          // Optional: same data from a WiFi gateway
+#include "gps_navigation.h"
 #include <N2kMessages.h>
 #include <N2kMessagesEnumToStr.h>
 #include <freertos/FreeRTOS.h>
@@ -434,6 +435,10 @@ void n2k_ingest_value(N2kField field, float value) {
             set_sensor_metadata(i, n2k_field_unit(field), label.c_str());
 }
 
+void n2k_invalidate_value(N2kField field) {
+    route_value(field, NAN);
+}
+
 // ── PGN Handlers ─────────────────────────────────────────────────────
 
 static void handle_engine_rapid(const tN2kMsg& msg) {          // PGN 127488
@@ -644,6 +649,13 @@ static void handle_distance_log(const tN2kMsg& msg) {          // PGN 128275
 static void handle_position_rapid(const tN2kMsg& msg) {        // PGN 129025
     double lat, lon;
     if (ParseN2kPositionRapid(msg, lat, lon)) {
+        if (gps_navigation_enabled()) {
+            if (!N2kIsNA(lat) && !N2kIsNA(lon))
+                gps_primary_position(lat, lon);
+            else
+                gps_primary_invalid();
+            return;
+        }
         if (!N2kIsNA(lat)) {
             g_nav_latitude  = (float)lat;
             route_value(N2K_LATITUDE, (float)lat);
@@ -652,6 +664,8 @@ static void handle_position_rapid(const tN2kMsg& msg) {        // PGN 129025
             g_nav_longitude = (float)lon;
             route_value(N2K_LONGITUDE, (float)lon);
         }
+    } else if (gps_navigation_enabled()) {
+        gps_primary_invalid();
     }
 }
 
@@ -660,6 +674,11 @@ static void handle_cog_sog(const tN2kMsg& msg) {               // PGN 129026
     tN2kHeadingReference ref;
     double cog, sog;
     if (ParseN2kCOGSOGRapid(msg, sid, ref, cog, sog)) {
+        if (gps_navigation_enabled()) {
+            gps_primary_field(N2K_COG, ref == N2khr_true && !N2kIsNA(cog) ? cog * 180.0 / PI : NAN);
+            gps_primary_field(N2K_SOG, !N2kIsNA(sog) && sog >= 0 ? sog : NAN);
+            return;
+        }
         if (!N2kIsNA(cog)) route_value(N2K_COG, (float)(cog * 180.0 / PI));
         if (!N2kIsNA(sog)) route_value(N2K_SOG, (float)sog);
     }
@@ -684,6 +703,28 @@ static void handle_gnss(const tN2kMsg& msg) {                  // PGN 129029
                       nSatellites, hdop, pdop, geoidalSep,
                       nReferenceStations, refStationType,
                       refStationID, refStationAge)) {
+        if (gps_navigation_enabled()) {
+            bool valid = gnssMethod >= N2kGNSSm_GNSSfix && gnssMethod <= N2kGNSSm_RTKFloat &&
+                         !N2kIsNA(lat) && !N2kIsNA(lon);
+            if (valid) gps_primary_position(lat, lon);
+            else gps_primary_invalid();
+            if (valid) {
+                gps_primary_field(N2K_GNSS_ALTITUDE, N2kIsNA(alt) ? NAN : alt);
+                gps_primary_field(N2K_GNSS_SATELLITES, nSatellites == 0xff ? NAN : nSatellites);
+                gps_primary_field(N2K_GNSS_HDOP, N2kIsNA(hdop) || hdop < 0 ? NAN : hdop);
+            }
+            if (daysSince1970 != 0xffff && daysSince1970 > 0 &&
+                !N2kIsNA(secondsSinceMidnight) && secondsSinceMidnight >= 0 && secondsSinceMidnight < 86400) {
+                time_t epoch = (time_t)daysSince1970 * 86400 + (time_t)secondsSinceMidnight;
+                struct tm t;
+                gmtime_r(&epoch, &t);
+                char iso[32];
+                snprintf(iso, sizeof(iso), "%04d-%02d-%02dT%02d:%02d:%02d",
+                         t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec);
+                gps_primary_datetime(iso);
+            }
+            return;
+        }
         if (daysSince1970 > 0) {
             time_t epoch = (time_t)daysSince1970 * 86400 + (time_t)secondsSinceMidnight;
             struct tm t;
@@ -698,6 +739,8 @@ static void handle_gnss(const tN2kMsg& msg) {                  // PGN 129029
         if (!N2kIsNA(alt)) route_value(N2K_GNSS_ALTITUDE, (float)alt);
         route_value(N2K_GNSS_SATELLITES, (float)nSatellites);
         if (!N2kIsNA(hdop)) route_value(N2K_GNSS_HDOP, (float)hdop);
+    } else if (gps_navigation_enabled()) {
+        gps_primary_invalid();
     }
 }
 
@@ -853,6 +896,18 @@ static void handle_system_time(const tN2kMsg& msg) {           // PGN 126992
     double secs;
     tN2kTimeSource source;
     if (ParseN2kSystemTime(msg, sid, days, secs, source)) {
+        if (gps_navigation_enabled()) {
+            if (days != 0xffff && days > 0 && !N2kIsNA(secs) && secs >= 0 && secs < 86400) {
+                time_t epoch = (time_t)days * 86400 + (time_t)secs;
+                struct tm t;
+                gmtime_r(&epoch, &t);
+                char iso[32];
+                snprintf(iso, sizeof(iso), "%04d-%02d-%02dT%02d:%02d:%02d",
+                         t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec);
+                gps_primary_datetime(iso);
+            }
+            return;
+        }
         if (days > 0) {
             time_t epoch = (time_t)days * 86400 + (time_t)secs;
             struct tm t;

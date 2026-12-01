@@ -4,6 +4,7 @@
 #include "version.h"
 #include "n2k_gateway.h"
 #include <nmea0183_network.h>
+#include "gps_navigation.h"
 #include "ota_guard.h"
 #include "ota_check.h"
 #include <Arduino.h>
@@ -2700,6 +2701,31 @@ static String json_escape(const String& in) {
 }
 
 
+const ConnectedGpsSettings& connected_gps_settings() {
+    static ConnectedGpsSettings settings;
+    static bool loaded = false;
+    if (!loaded) {
+        Preferences p;
+        if (p.begin("connected-gps", true)) {
+            uint8_t flags = p.getUChar("settings", 0);
+            settings.enabled = (flags & 1) != 0;
+            settings.local_only = (flags & 2) != 0;
+            p.end();
+        }
+        loaded = true;
+    }
+    return settings;
+}
+
+static bool save_connected_gps_settings(const ConnectedGpsSettings& settings) {
+    Preferences p;
+    if (!p.begin("connected-gps", false)) return false;
+    uint8_t flags = (settings.enabled ? 1 : 0) | (settings.local_only ? 2 : 0);
+    bool ok = p.putUChar("settings", flags) == 1;
+    p.end();
+    return ok;
+}
+
 void handle_network_page() {
     String html = "<html><head>";
     html += STYLE;
@@ -2760,6 +2786,19 @@ void handle_network_page() {
                 "if it has one. Set the WiFi at the top of this page to that network.</p>";
         html += "</div>";
     }
+    const ConnectedGpsSettings& gps = connected_gps_settings();
+    html += "<h3>Connected GPS</h3>";
+    html += "<div class='form-row'><label for='gps_enabled'>Enable connected GPS</label>"
+            "<input type='checkbox' id='gps_enabled' name='gps_enabled' value='1'" +
+            String(gps.enabled ? " checked" : "") + "></div>";
+    html += "<div class='form-row'><label for='gps_policy'>GPS policy:</label>"
+            "<select id='gps_policy' name='gps_policy'>"
+            "<option value='fallback'" + String(!gps.local_only ? " selected" : "") +
+            ">Primary with local fallback</option>"
+            "<option value='local'" + String(gps.local_only ? " selected" : "") +
+            ">Local only</option></select></div>";
+    html += "<div class='form-row'><label>Connected GPS status:</label><span>" +
+            html_attr_escape(gps_navigation_status()) + "</span></div>";
     html += "<div style='text-align:center;margin-top:16px;'><button class='tab-btn' type='submit' style='padding:10px 18px;'>Save & Reboot</button></div>";
     html += "</form>";
 
@@ -2857,6 +2896,11 @@ static bool read_n2k_source_args(N2kGwSettings& gw, String& problem) {
 
 void handle_save_wifi() {
     if (config_server.method() == HTTP_POST) {
+        String gps_policy = config_server.arg("gps_policy");
+        if (config_server.hasArg("gps_policy") && gps_policy != "fallback" && gps_policy != "local") {
+            config_server.send(400, "text/plain", "Invalid connected GPS policy.");
+            return;
+        }
         nmea0183::Settings input;
         String input_problem;
         if (!nmea0183::read_settings(config_server, input, input_problem, true)) {
@@ -2882,6 +2926,15 @@ void handle_save_wifi() {
         if (config_server.hasArg("src") && !nmea0183::save_settings(input)) {
             config_server.send(500, "text/plain", "Could not save NMEA0183 settings. Not rebooting.");
             return;
+        }
+        if (config_server.hasArg("gps_policy")) {
+            ConnectedGpsSettings gps;
+            gps.enabled = config_server.hasArg("gps_enabled");
+            gps.local_only = gps_policy == "local";
+            if (!save_connected_gps_settings(gps)) {
+                config_server.send(500, "text/plain", "Could not save connected GPS settings. Not rebooting.");
+                return;
+            }
         }
         saved_ssid = config_server.arg("ssid");
         saved_password = config_server.arg("password");
@@ -3263,6 +3316,7 @@ void setup_network() {
     int tries = 0;
     while (WiFi.status() != WL_CONNECTED && tries < (int)wifi_wait_sec * 2) {
         delay(500);
+        gps_navigation_poll();
         Serial.print(".");
         tries++;
         // Silence buzzer during WiFi wait — setup() may have left BEE_EN/PIN6

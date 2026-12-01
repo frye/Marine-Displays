@@ -80,6 +80,7 @@ static lv_color_t* a_cbuf[NUM_SCREENS];    // PSRAM canvas buffer
 
 // Status-band label (distance, bearing, max-drift, radius)
 static lv_obj_t* a_status_lbl[NUM_SCREENS];
+static lv_obj_t* a_gps_warning_lbl[NUM_SCREENS];
 
 // Depth label (top-left corner of map area)
 static lv_obj_t* a_depth_lbl[NUM_SCREENS];
@@ -353,6 +354,12 @@ void anchor_display_create(int n) {
     lv_obj_set_pos(a_status_lbl[n], 6, 4);
     lv_label_set_text(a_status_lbl[n], "No GPS");
 
+    a_gps_warning_lbl[n] = lv_label_create(a_bg[n]);
+    lv_obj_set_style_text_color(a_gps_warning_lbl[n], lv_color_make(255, 190, 60), 0);
+    lv_obj_set_style_text_font(a_gps_warning_lbl[n], &inter_16, 0);
+    lv_obj_set_pos(a_gps_warning_lbl[n], 6, 25);
+    lv_label_set_text(a_gps_warning_lbl[n], "");
+
     // Depth label — top-right, only shown when a depth source is configured
     a_depth_lbl[n] = lv_label_create(a_bg[n]);
     lv_obj_set_style_text_color(a_depth_lbl[n], lv_color_make(100, 200, 255), 0);
@@ -614,7 +621,7 @@ void anchor_display_touch(int n, int x, int y) {
 
 // ── Update (called every loop tick) ─────────────────────────────────────────
 void anchor_display_update(int n, float own_lat, float own_lon,
-                           float cog_deg, float sog_ms, float depth_m) {
+                           float cog_deg, float sog_ms, float depth_m, bool waiting_fallback) {
     if (!a_created[n] || !a_canvas[n]) return;
 
     // Store own position for tap-to-anchor conversion
@@ -737,7 +744,7 @@ void anchor_display_update(int n, float own_lat, float own_lon,
     if (!a_status_lbl[n]) return;
     char buf[80];
     if (!has_gps) {
-        snprintf(buf, sizeof(buf), "No GPS");
+        snprintf(buf, sizeof(buf), "%s", waiting_fallback ? "No GPS (waiting for fallback)" : "No GPS");
     } else if (!has_anchor) {
         snprintf(buf, sizeof(buf), "Tap map or Drop Here to set anchor");
     } else {
@@ -761,6 +768,11 @@ void anchor_display_update(int n, float own_lat, float own_lon,
     }
 }
 
+void anchor_display_gps_warning(int n, const char* text) {
+    if (n < 0 || n >= NUM_SCREENS || !a_gps_warning_lbl[n]) return;
+    canvas_label_if_changed(a_gps_warning_lbl[n], text ? text : "");
+}
+
 // ── Destroy ───────────────────────────────────────────────────────────────────
 void anchor_display_destroy(int n) {
     if (!a_created[n]) return;
@@ -768,6 +780,7 @@ void anchor_display_destroy(int n) {
     if (a_cbuf[n]) { heap_caps_free(a_cbuf[n]); a_cbuf[n] = NULL; }
     a_canvas[n] = NULL;
     a_status_lbl[n] = NULL;
+    a_gps_warning_lbl[n] = NULL;
     a_alarm_lbl[n]  = NULL;
     a_drop_lbl[n]   = NULL;
     a_radius_lbl[n] = NULL;

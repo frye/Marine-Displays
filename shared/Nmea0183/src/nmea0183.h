@@ -55,6 +55,12 @@ public:
     virtual void datetime(const char* iso8601) = 0;
     virtual void ais(const AisReport&) = 0;
     virtual void ais_reset() {}
+    // Checksummed, structurally supported GNSS sentence, including no-fix.
+    // Called before its updates; timestamp is the completing feed() timestamp.
+    virtual void gps_sentence(uint32_t timestamp) { (void)timestamp; }
+    virtual void invalid_position(uint32_t timestamp) { (void)timestamp; }
+    // Seconds since midnight identify a position sentence's GNSS epoch.
+    virtual void position_epoch(uint32_t seconds, bool valid) { (void)seconds; (void)valid; }
 };
 
 struct Counters {
@@ -66,7 +72,9 @@ struct Counters {
 
 class Decoder {
 public:
-    explicit Decoder(Sink& sink) : sink_(sink) {}
+    // gps_only admits GP/GN/GL/GA/GB/BD/GQ/GI RMC/GGA/GNS/GLL/GSA/ZDA/VTG
+    // only; filtered sentences cannot emit updates or assemble AIS payloads.
+    explicit Decoder(Sink& sink, bool gps_only = false) : sink_(sink), gps_only_(gps_only) {}
     void reset();
     void feed(const uint8_t* bytes, size_t size, uint32_t now, uint64_t source = 0);
     // UDP sentence framing never carries across packet boundaries.
@@ -85,6 +93,7 @@ private:
         char payload[768] = {};
     } assemblies_[4];
     Sink& sink_;
+    bool gps_only_;
     Counters counters_;
     char line_[512] = {};
     size_t length_ = 0;
@@ -97,6 +106,7 @@ private:
     bool ais_payload(const char* payload, size_t size, unsigned fill, bool own);
     void emit(Field field, double value);
     void nav_position(const char* lat, const char* ns, const char* lon, const char* ew);
+    void nav_epoch(const char* time);
     void utc(const char* time, int year, int month, int day);
 };
 

@@ -47,6 +47,99 @@ static void raw(Decoder& d, const std::string& bytes, uint32_t now = 100, uint64
 }
 static void send(Decoder& d, const std::string& body) { raw(d, sentence(body)); }
 
+static void gps_callbacks_and_filter() {
+    // Capture above deliberately implements neither optional callback.
+    struct GpsCapture : Capture {
+        std::vector<uint32_t> sentences, invalid;
+        std::vector<uint32_t> positions, value_times, datetime_times;
+        std::vector<uint32_t> epochs;
+        uint32_t current = 0;
+        void gps_sentence(uint32_t timestamp) override {
+            current = timestamp;
+            sentences.push_back(timestamp);
+        }
+        void invalid_position(uint32_t timestamp) override { invalid.push_back(timestamp); }
+        void position_epoch(uint32_t epoch, bool valid) override {
+            if (valid) epochs.push_back(epoch);
+        }
+        void position(double la, double lo) override {
+            positions.push_back(current);
+            Capture::position(la, lo);
+        }
+        void value(Field f, double v) override {
+            value_times.push_back(current);
+            Capture::value(f, v);
+        }
+        void datetime(const char* iso) override {
+            datetime_times.push_back(current);
+            Capture::datetime(iso);
+        }
+    };
+    const std::string rmc = sentence("GNRMC,123519,A,4807.038,N,01131.000,E,22.4,84.4,230394,,,A");
+    for (size_t split = 0; split < rmc.size() - 1; ++split) {
+        GpsCapture c; Decoder d(c, true);
+        raw(d, rmc.substr(0, split), 17);
+        assert(c.sentences.empty());
+        raw(d, rmc.substr(split), 42);
+        assert(c.sentences == std::vector<uint32_t>{42});
+        assert(c.positions == std::vector<uint32_t>{42});
+        assert(c.epochs == std::vector<uint32_t>{12 * 3600 + 35 * 60 + 19});
+        assert(c.datetime_times == std::vector<uint32_t>{42});
+        for (uint32_t timestamp : c.value_times) assert(timestamp == 42);
+        assert(c.invalid.empty() && d.counters().accepted == 1);
+        c.expect(Field::Sog, 22.4 * KNOT);
+        c.expect(Field::Cog, 84.4 * RAD);
+        raw(d, "ignored noise", 999);
+        // Later feed/draining cannot re-age any previously delivered timestamp.
+        assert(c.sentences.front() == 42 && c.positions.front() == 42);
+    }
+    const char* no_fix[] = {
+        "GPRMC,123519,V,,,,,,,230394,,,N",
+        "GPGGA,123519,,,,,0,00,99.9,,M,,M,,",
+        "GNGNS,123519,,,,,NN,00,99.9,,,,",
+        "GPGLL,,,,,123519,V,N",
+        "GPRMC,123519,A,4807.038,N,01131.000,E,22.4,84.4,230394,,,N",
+        "GPGLL,4807.038,N,01131.000,E,123519,A,N"
+    };
+    GpsCapture c; Decoder d(c, true);
+    uint32_t timestamp = 100;
+    for (const char* body : no_fix) {
+        raw(d, sentence(body), timestamp);
+        assert(c.sentences.back() == timestamp && c.invalid.back() == timestamp);
+        ++timestamp;
+    }
+    assert(c.sentences.size() == 6 && c.invalid.size() == 6);
+    assert(d.counters().accepted == 6 && d.counters().bad == 0);
+    assert(c.values.empty() && c.positions.empty() && c.time.empty());
+    raw(d, "noise\r\n$GPRMC,123519,V,,,,,,,230394*00\r\n", 200);
+    send(d, "GPRMC,123519,V"); // Checksummed but structurally truncated.
+    send(d, "GPZZZ,1,2");
+    send(d, "IIVTG,120,T,115,M,10,N,18.52,K,A");
+    send(d, "GPHDT,120,T");
+    send(d, "GPXDR,G,4,,navigation.gnss.horizontalDilution");
+    raw(d, sentence("GPRMC,123519,V,,,,,,,230394,,,N", '!'));
+    raw(d, sentence("AIVDM,1,1,,A,15Muq?P0000G?t@E>4p@0?wT0<0u,0", '!'));
+    assert(c.sentences.size() == 6 && c.invalid.size() == 6);
+    assert(c.targets.empty() && c.values.empty());
+    assert(d.counters().accepted == 6 && d.counters().bad == 2);
+    // All supported GPS families are communication even without emitted values.
+    send(d, "GPGSA,A,1,,,,,,,,,,,,,99.9,99.9,99.9");
+    send(d, "GPVTG,,T,,M,,N,,K,N");
+    send(d, "GPZDA,123519,23,03,1994,00,00");
+    assert(c.sentences.size() == 9 && c.invalid.size() == 6);
+    assert(c.time == "1994-03-23T12:35:19Z");
+    // Default decoder still decodes non-GPS and supports old sinks unchanged.
+    GpsCapture mixed; Decoder legacy(mixed);
+    send(legacy, "IIHDT,120,T");
+    send(legacy, no_fix[0]);
+    mixed.expect(Field::HeadingTrue, 120 * RAD);
+    assert(mixed.sentences.size() == 1 && mixed.invalid.size() == 1);
+    raw(legacy, sentence("GPRMC,123519,A,9960.000,N,01131.000,E,1,1,230394,,,A"), 250);
+    assert(mixed.invalid.size() == 2 && mixed.invalid.back() == 250);
+    raw(legacy, sentence("GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,10,M,0,M,,"), 1500);
+    assert(mixed.epochs.size() == 2 && mixed.epochs[0] == mixed.epochs[1]);
+}
+
 static void framing_and_validity() {
     const std::string rmc = "$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A\r\n";
     for (size_t split = 0; split <= rmc.size(); ++split) {
@@ -273,7 +366,7 @@ static void noise_recovery() {
     c.expect(Field::HeadingTrue, 123 * RAD);
 }
 int main() {
-    framing_and_validity(); measurements(); alternate_units(); reconnect_timer(); ais(); noise_recovery();
+    framing_and_validity(); gps_callbacks_and_filter(); measurements(); alternate_units(); reconnect_timer(); ais(); noise_recovery();
     uint16_t port = 0;
     for (const char* text : {"", "0", "-1", "65536", "123abc", "1.5", " 80", "999999999999999"})
         assert(!parse_port(text, port));

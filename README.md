@@ -36,6 +36,8 @@ The Signal K versions connect over WiFi using a WebSocket and subscribe to the d
 
 Both square builds also accept **TCP client (NMEA0183)** or **UDP listener (NMEA0183)** as an alternative source. This includes a plain DataHub stream forwarded through a remote TCP relay. See [NMEA0183 setup, supported readings and limitations](docs/nmea0183.md).
 
+The [local GPS integration plan](docs/local-gps.md) covers a V4 NMEA display connection; the hardware is untested and support depends on the installed firmware.
+
 It's all available for free here, try it, test, tell me what works.
 
 Case - For the Square Display can be found here https://makerworld.com/en/models/2821808-square-marine-display-enclosure 

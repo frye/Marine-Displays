@@ -26,6 +26,12 @@ void set_auto_scroll_interval(uint16_t sec);
 void setup_network();
 void wifi_keepalive();   // call from loop(): rejoins WiFi if a working connection drops
 
+struct ConnectedGpsSettings {
+    bool enabled = false;
+    bool local_only = false;
+};
+const ConnectedGpsSettings& connected_gps_settings();
+
 // Call from loop() to collect async WiFi scan results into the cache
 void poll_wifi_scan();
 

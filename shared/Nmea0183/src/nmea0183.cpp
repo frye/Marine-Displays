@@ -142,6 +142,15 @@ bool valid_host(const char* text) {
     return previous != '-';
 }
 static bool eq(const char* a, const char* b) { return strcmp(a, b) == 0; }
+static bool gps_sentence_id(const char* id) {
+    const char* type = id + 2;
+    bool talker = false;
+    static const char* const talkers[] = {"GP", "GN", "GL", "GA", "GB", "BD", "GQ", "GI"};
+    for (const char* gnss : talkers)
+        if (strncmp(id, gnss, 2) == 0) talker = true;
+    return talker && (eq(type, "RMC") || eq(type, "GGA") || eq(type, "GNS") ||
+                     eq(type, "GLL") || eq(type, "GSA") || eq(type, "ZDA") || eq(type, "VTG"));
+}
 static double speed(double value, const char* unit) {
     if (value < 0) return NAN;
     if (eq(unit, "N")) return value * KNOT;
@@ -218,6 +227,8 @@ void Decoder::finish() {
         fields[count++] = p + 1;
     }
     if (strlen(fields[0]) != 5) { ++counters_.unsupported; return; }
+    const bool gps = line_[0] == '$' && gps_sentence_id(fields[0]);
+    if (gps_only_ && !gps) { ++counters_.unsupported; return; }
     uint32_t bad_before = counters_.bad;
     if (sentence(fields, count)) {
         if (counters_.bad == bad_before) ++counters_.accepted;
@@ -230,10 +241,25 @@ void Decoder::emit(Field field, double value) {
 }
 void Decoder::nav_position(const char* lat, const char* ns, const char* lon, const char* ew) {
     double la, lo;
-    if (!coordinate(lat, ns, true, la) || !coordinate(lon, ew, false, lo)) return;
+    if (!coordinate(lat, ns, true, la) || !coordinate(lon, ew, false, lo)) {
+        sink_.invalid_position(now_);
+        return;
+    }
     sink_.position(la, lo);
     emit(Field::Latitude, la);
     emit(Field::Longitude, lo);
+}
+void Decoder::nav_epoch(const char* time) {
+    double t;
+    if (!number(time, t) || t < 0 || t >= 240000) {
+        sink_.position_epoch(0, false);
+        return;
+    }
+    int hour = static_cast<int>(t / 10000);
+    int minute = static_cast<int>(t / 100) % 100;
+    int second = static_cast<int>(t) % 100;
+    bool valid = minute < 60 && second < 60;
+    sink_.position_epoch(valid ? static_cast<uint32_t>(hour * 3600 + minute * 60 + second) : 0, valid);
 }
 void Decoder::utc(const char* time, int year, int month, int day) {
     double t;
@@ -267,6 +293,8 @@ bool Decoder::sentence(char** f, size_t n) {
             ++counters_.bad; return true;
         }
     }
+    const bool gps = line_[0] == '$' && gps_sentence_id(f[0]);
+    if (gps) sink_.gps_sentence(now_);
     auto text = [&](size_t i) { return i < n ? f[i] : ""; };
     auto is = [&](size_t i, const char* s) { return eq(text(i), s); };
     auto val = [&](size_t i) { double v; return number(text(i), v) ? v : NAN; };
@@ -280,7 +308,9 @@ bool Decoder::sentence(char** f, size_t n) {
     auto mode_valid = [&](size_t i) { return !is(i, "N") && !is(i, "V"); };
     if (eq(type, "VDM") || eq(type, "VDO")) return ais_sentence(f, n);
     if (eq(type, "RMC")) {
+        if (gps && (!is(2, "A") || !mode_valid(12))) sink_.invalid_position(now_);
         if (n < 10 || !is(2, "A") || !mode_valid(12)) return true;
+        nav_epoch(text(1));
         nav_position(text(3), text(4), text(5), text(6));
         emit(Field::Sog, positive(7) * KNOT); emit(Field::Cog, angle(8));
         emit(Field::Variation, signed_angle(10, 11));
@@ -297,9 +327,29 @@ bool Decoder::sentence(char** f, size_t n) {
         unsigned fix;
         if (gns) {
             // Every constellation marked N means no valid fix.
-            if (!*text(6) || strspn(text(6), "N") == strlen(text(6))) return true;
-            if (strspn(text(6), "ADEFMNPRS") != strlen(text(6))) return true;
-        } else if (!integer(text(6), fix, 8) || fix == 0) return true;
+            if (!*text(6)) {
+                if (gps) sink_.invalid_position(now_);
+                return true;
+            }
+            if (strspn(text(6), "N") == strlen(text(6))) {
+                if (gps) sink_.invalid_position(now_);
+                return true;
+            }
+            if (strspn(text(6), "ADEFMNPRS") != strlen(text(6))) {
+                if (gps) sink_.invalid_position(now_);
+                return true;
+            }
+        } else {
+            if (!integer(text(6), fix, 8)) {
+                if (gps) sink_.invalid_position(now_);
+                return true;
+            }
+            if (fix == 0) {
+                if (gps) sink_.invalid_position(now_);
+                return true;
+            }
+        }
+        nav_epoch(text(1));
         nav_position(text(2), text(3), text(4), text(5));
         unsigned sats;
         if (integer(text(7), sats, 99)) emit(Field::Satellites, sats);
@@ -308,7 +358,11 @@ bool Decoder::sentence(char** f, size_t n) {
         return true;
     }
     if (eq(type, "GLL")) {
-        if (is(6, "A") && mode_valid(7)) nav_position(text(1), text(2), text(3), text(4));
+        if (gps && (!is(6, "A") || !mode_valid(7))) sink_.invalid_position(now_);
+        if (is(6, "A") && mode_valid(7)) {
+            nav_epoch(text(5));
+            nav_position(text(1), text(2), text(3), text(4));
+        }
         return true;
     }
     if (eq(type, "GSA")) {
