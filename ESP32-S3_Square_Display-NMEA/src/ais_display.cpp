@@ -225,16 +225,15 @@ void ais_display_update(int n, float own_lat, float own_lon,
     // second, and a periodic redraw picks up lost/expired transitions.
     // NOTE: a_last_redraw / a_prev_* are module-scope so ais_display_create()
     // can reset them to force a redraw after a destroy+create cycle.
-    unsigned long now = millis();
     bool own_changed = (isnan(own_cog) != isnan(a_prev_cog[n]))
                      || (!isnan(own_cog) && fabsf(own_cog - a_prev_cog[n]) > 0.5f)
                      || (isnan(own_sog) != isnan(a_prev_sog[n]))
                      || (!isnan(own_sog) && fabsf(own_sog - a_prev_sog[n]) > 0.05f);
-    unsigned long since = now - a_last_redraw[n];
-
     // Snapshot targets first. If the lock is busy, keep the previous frame
     // and try again on the next call instead of drawing an empty radar.
     if (!g_ais_mutex || !xSemaphoreTake(g_ais_mutex, pdMS_TO_TICKS(20))) return;
+    unsigned long now = millis();
+    unsigned long since = now - a_last_redraw[n];
     bool targets_changed = g_ais_store.revision() != a_prev_revision[n];
     if (!a_force_redraw[n] && !own_changed && !(targets_changed && since >= 1000) && since < 2000) {
         xSemaphoreGive(g_ais_mutex);
@@ -536,7 +535,7 @@ void ais_fetch_targets(const char* server_ip, uint16_t server_port) {
         uint32_t mmsi = synthetic_id++;
 
         if (!g_ais_store.update_position(mmsi, lat, lon, cog, sog, now_ms,
-                                         (float)g_nav_latitude, (float)g_nav_longitude)) continue;
+                                         (float)g_nav_latitude, (float)g_nav_longitude, true)) continue;
 
         if (vessel.containsKey("name")) {
             const char* nm = vessel["name"].is<const char*>() ? vessel["name"].as<const char*>() : NULL;

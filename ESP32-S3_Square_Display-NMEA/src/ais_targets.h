@@ -21,6 +21,7 @@ struct Target {
     float cog;              // degrees true, NAN if unknown
     float sog;              // knots, NAN if unknown
     bool  has_position;
+    bool  snapshot;         // Signal K controls the lifetime of snapshot entries
     char  name[21];
 };
 
@@ -36,7 +37,7 @@ public:
     // first, then the target furthest from own ship. If the
     // new target is itself the furthest, it is dropped. Returns false if dropped.
     bool update_position(uint32_t mmsi, float lat, float lon, float cog, float sog,
-                         uint32_t now, float own_lat, float own_lon);
+                         uint32_t now, float own_lat, float own_lon, bool snapshot = false);
 
     // Store a name. A name for an unknown vessel never displaces a target
     // that has a position.

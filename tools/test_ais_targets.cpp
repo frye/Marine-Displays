@@ -48,6 +48,28 @@ static void test_slow_reporter_survives() {
     }
 }
 
+static void test_snapshot_and_stream_aging() {
+    Target slots[2];
+    TargetStore s(slots, 2);
+    assert(s.update_position(1, OWN_LAT, OWN_LON, 0, 0, 1000, OWN_LAT, OWN_LON, true));
+    assert(s.update_name(1, "SNAPSHOT", 1000));
+    add(s, 2, 0.1f, 1000);
+    assert(s.state(*find(s, 1), 1000 + REMOVE_AFTER_MS) == State::Active);
+    assert(s.state(*find(s, 2), 1000 + LOST_AFTER_MS) == State::Lost);
+    assert(s.prune(1000 + REMOVE_AFTER_MS));
+    assert(find(s, 1) && !find(s, 2));
+    assert(strcmp(find(s, 1)->name, "SNAPSHOT") == 0);
+
+    // A successful new snapshot replaces the old one.
+    s.clear();
+    assert(!find(s, 1));
+    assert(s.update_position(3, OWN_LAT, OWN_LON, 0, 0, 1000 + REMOVE_AFTER_MS,
+                             OWN_LAT, OWN_LON, true));
+    // A later stream update of the same target resumes stream aging.
+    add(s, 3, 0.1f, 1000 + REMOVE_AFTER_MS);
+    assert(s.state(*find(s, 3), 1000 + REMOVE_AFTER_MS + LOST_AFTER_MS) == State::Lost);
+}
+
 static void test_lost_target_recovers() {
     Target slots[1];
     TargetStore s(slots, 1);
@@ -143,6 +165,7 @@ static void test_revision_and_wraparound() {
 int main() {
     test_lost_and_removed();
     test_slow_reporter_survives();
+    test_snapshot_and_stream_aging();
     test_lost_target_recovers();
     test_full_table_drops_furthest();
     test_eviction_order();

@@ -54,12 +54,12 @@ Target* TargetStore::oldest_without_position() {
 
 bool TargetStore::expired(const Target& t, uint32_t now) const {
     uint32_t since = t.has_position ? t.position_ms : t.seen_ms;
-    return now - since >= REMOVE_AFTER_MS;
+    return !t.snapshot && now - since >= REMOVE_AFTER_MS;
 }
 
 State TargetStore::state(const Target& t, uint32_t now) const {
     if (!t.mmsi || expired(t, now)) return State::Expired;
-    if (t.has_position && now - t.position_ms >= LOST_AFTER_MS) return State::Lost;
+    if (!t.snapshot && t.has_position && now - t.position_ms >= LOST_AFTER_MS) return State::Lost;
     return State::Active;
 }
 
@@ -79,7 +79,7 @@ bool TargetStore::prune(uint32_t now) {
 }
 
 bool TargetStore::update_position(uint32_t mmsi, float lat, float lon, float cog, float sog,
-                                  uint32_t now, float own_lat, float own_lon) {
+                                  uint32_t now, float own_lat, float own_lon, bool snapshot) {
     if (!capacity_ || !mmsi || !valid_position(lat, lon)) return false;
     Target* t = find(mmsi);
     if (t && expired(*t, now)) {
@@ -110,6 +110,7 @@ bool TargetStore::update_position(uint32_t mmsi, float lat, float lon, float cog
     t->cog = cog;
     t->sog = sog;
     t->has_position = true;
+    t->snapshot = snapshot;
     t->position_ms = t->seen_ms = now;
     ++revision_;
     return true;
