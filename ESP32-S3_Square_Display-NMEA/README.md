@@ -25,6 +25,15 @@ It features:
 - OTA updates
 - NMEA 2000 over WiFi from a gateway — see below
 
+### AIS zoom controls
+
+On the AIS radar, the top-right `+` button zooms in to the next smaller radius;
+`-` below it zooms out. They stop and dim at 0.1 and 20 NM. Each screen keeps
+its selected radius when reopened or restarted, and the web settings show the
+same selection on reload. If storage fails, the range stays unchanged and a
+`[AIS] Range save failed` message is logged. The vessel-card close button matches
+the size of the `i` and zoom buttons.
+
 ### NMEA 2000 over WiFi
 
 For firmware development without hardware, use the [browser simulator](../simulator/README.md). It runs this project's normal merged firmware image with virtual display/touch/SD hardware and TCP or UDP gateway input, without a CAN connection.
