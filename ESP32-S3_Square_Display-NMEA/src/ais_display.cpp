@@ -120,6 +120,7 @@ static lv_obj_t* a_card_count[NUM_SCREENS]  = {};
 
 enum AisTouch { TOUCH_NONE, TOUCH_RADAR, TOUCH_INFO, TOUCH_CLOSE, TOUCH_PREV, TOUCH_NEXT };
 static const int TAP_SLOP_PX = 15;  // more movement than this is a swipe, not a tap
+static const uint32_t TAP_BOUNCE_MS = 200;  // re-press sooner than this is contact bounce
 static const int TAP_HIT_PX  = 24;  // how close a tap must be to a vessel
 
 static lv_color_t col_stationary() { return lv_color_make(0, 180, 255); }
@@ -321,11 +322,20 @@ static void ais_touch_cb(lv_event_t* e) {
     lv_point_t p = {0, 0};
     lv_indev_t* indev = lv_indev_get_act();
     if (indev) lv_indev_get_point(indev, &p);
+    // A press that follows the last release almost immediately is contact
+    // bounce, not a new tap, so it can't step through several vessels.
+    static uint32_t last_release_ms[NUM_SCREENS] = {0};
+    static bool press_ok[NUM_SCREENS] = {false};
+    uint32_t now = millis();
     if (code == LV_EVENT_PRESSED) {
         a_press_pt[n] = p;
-    } else if (abs(p.x - a_press_pt[n].x) <= TAP_SLOP_PX
-               && abs(p.y - a_press_pt[n].y) <= TAP_SLOP_PX) {
-        ais_tap(n, role, p);
+        press_ok[n] = (now - last_release_ms[n]) >= TAP_BOUNCE_MS;
+    } else {
+        last_release_ms[n] = now;
+        if (press_ok[n] && abs(p.x - a_press_pt[n].x) <= TAP_SLOP_PX
+            && abs(p.y - a_press_pt[n].y) <= TAP_SLOP_PX) {
+            ais_tap(n, role, p);
+        }
     }
     if (a_swipe[n]) lv_event_send(a_swipe[n], code, lv_event_get_param(e));
 }
