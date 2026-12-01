@@ -43,9 +43,11 @@ public:
             }
             return;
         }
-        if (report.position) ais_n2k_update_position(report.mmsi, report.latitude, report.longitude, report.cog, report.sog);
+        if (report.position) ais_update_position_report(report.mmsi, report.latitude, report.longitude,
+                                                       report.cog, report.sog, report.second);
         if (report.name[0]) ais_n2k_update_name(report.mmsi, report.name);
     }
+    void ais_reset() override { ais_reset_stream_motion(); }
 };
 
 bool start_nmea0183_input() {

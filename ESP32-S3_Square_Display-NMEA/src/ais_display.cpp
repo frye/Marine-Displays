@@ -43,6 +43,7 @@ typedef struct {
     uint32_t mmsi;
     float lat, lon, cog, sog;
     bool  lost;
+    ais::Motion motion;
     char  name[21];
 } AisDrawTarget;
 static AisDrawTarget* g_ais_draw = psram_array<AisDrawTarget>(AIS_MAX_TARGETS);
@@ -77,10 +78,11 @@ struct AisItem {
     dirty_rects::Rect rect;
     int16_t pts[6];   // "N": x, y, width; target: bow, port, starboard
     int16_t cx, cy;   // target centre, used for the selection brackets
-    bool north, lost, moving, selected;
+    bool north, lost, selected;
+    ais::Motion motion;
 
     bool operator==(const AisItem& o) const {
-        if (north != o.north || lost != o.lost || moving != o.moving
+        if (north != o.north || lost != o.lost || motion != o.motion
             || selected != o.selected) return false;
         if (memcmp(pts, o.pts, sizeof(pts)) != 0) return false;
         return !selected || (cx == o.cx && cy == o.cy);
@@ -127,6 +129,11 @@ static lv_color_t col_stationary() { return lv_color_make(0, 180, 255); }
 static lv_color_t col_moving()     { return lv_color_make(60, 220, 90); }
 static lv_color_t col_lost()       { return lv_color_make(255, 140, 0); }
 static lv_color_t col_highlight()  { return lv_color_make(255, 230, 60); }
+static lv_color_t motion_color(ais::Motion motion) {
+    if (motion == ais::Motion::Moving) return col_moving();
+    if (motion == ais::Motion::Stationary) return col_stationary();
+    return lv_color_make(160, 160, 160);
+}
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 static lv_obj_t* screen_obj(int n) {
@@ -242,7 +249,7 @@ static void ais_draw_item(lv_obj_t* canvas, const AisItem& it) {
         return;
     }
     // Lost targets (no position for 6 min) are drawn orange until removed.
-    lv_color_t col = it.lost ? col_lost() : it.moving ? col_moving() : col_stationary();
+    lv_color_t col = it.lost ? col_lost() : motion_color(it.motion);
     canvas_line(canvas, it.pts[0], it.pts[1], it.pts[2], it.pts[3], col);
     canvas_line(canvas, it.pts[2], it.pts[3], it.pts[4], it.pts[5], col);
     canvas_line(canvas, it.pts[4], it.pts[5], it.pts[0], it.pts[1], col);
@@ -456,9 +463,8 @@ static void ais_card_update(int n, int sel, int rank, int count, float own_lat, 
                                                  own_cog, own_sog, t.cog, t.sog);
         if (c.valid) fmt_range(v[2], sizeof(v[2]), c.cpa_nm * AIS_NM_TO_METRES);
         if (c.valid && c.closing) fmt_minutes(v[5], sizeof(v[5]), c.tcpa_min);
-        bool moving = ais_select::is_moving(t.sog);
-        status = t.lost ? "LOST" : moving ? "UNDERWAY" : "STATIONARY";
-        status_col = t.lost ? col_lost() : moving ? col_moving() : col_stationary();
+        status = t.lost ? "LOST" : ais::motion_label(t.motion);
+        status_col = t.lost ? col_lost() : motion_color(t.motion);
         snprintf(count_txt, sizeof(count_txt), "%d/%d", rank, count);
     }
     canvas_label_if_changed(a_card_title[n], title);
@@ -636,6 +642,7 @@ void ais_display_update(int n, float own_lat, float own_lon,
         d.lon = tgt.lon;
         d.cog = tgt.cog;
         d.sog = tgt.sog;
+        d.motion = tgt.motion;
         d.lost = st == ais::State::Lost;
         memcpy(d.name, tgt.name, sizeof(d.name));
     }
@@ -703,7 +710,7 @@ void ais_display_update(int n, float own_lat, float own_lon,
         AisItem& it = items[item_count++];
         memset(&it, 0, sizeof(it));
         it.lost = tgt.lost;
-        it.moving = ais_select::is_moving(tgt.sog);
+        it.motion = tgt.motion;
         it.cx = tx;
         it.cy = ty;
         // Bow, port, starboard
@@ -721,7 +728,7 @@ void ais_display_update(int n, float own_lat, float own_lon,
         if (plotted) {
             g_plot_src[plot_count] = (uint16_t)t;
             plotted[plot_count++] = {tgt.mmsi, (int16_t)tx, (int16_t)ty, dist_m,
-                                     it.moving, tgt.lost};
+                                     tgt.motion == ais::Motion::Moving, tgt.lost};
         }
         if (!tgt.lost) visible_count++;
     }
@@ -874,6 +881,13 @@ void ais_fetch_targets(const char* server_ip, uint16_t server_port) {
     // Fetch own vessel identifier from Signal K (e.g. "vessels.urn:mrn:imo:mmsi:123456789")
     // Cache it — it never changes during a session.
     static String self_key;
+    static String self_server;
+    String endpoint = String(server_ip) + ":" + String(server_port);
+    if (self_server != endpoint) {
+        self_key = "";
+        g_ais_self_key_failed = false;
+        self_server = endpoint;
+    }
     if (self_key.isEmpty() && !g_ais_self_key_failed) {
         HTTPClient hSelf;
         char selfUrl[128];
@@ -919,13 +933,23 @@ void ais_fetch_targets(const char* server_ip, uint16_t server_port) {
         Serial.printf("[AIS] JSON parse error: %s\n", err.c_str());
         return;
     }
+    if (!doc.is<JsonObject>()) {
+        Serial.println("[AIS] Expected a vessel object; keeping the previous snapshot");
+        return;
+    }
 
     if (!xSemaphoreTake(g_ais_mutex, pdMS_TO_TICKS(100))) return;
 
-    // Signal K keeps its own vessel list and ages it, so mirror each poll.
-    g_ais_store.clear();
+    // Reconcile by full vessel identity so cached polls preserve motion history.
+    static String snapshot_server;
+    if (snapshot_server != endpoint) {
+        g_ais_store.begin_snapshot();
+        g_ais_store.end_snapshot();
+        snapshot_server = endpoint;
+    }
+    g_ais_store.begin_snapshot();
     uint32_t now_ms = millis();
-    uint32_t synthetic_id = 1000000000UL;  // unique within this replacement snapshot
+    bool missing_freshness = false;
     JsonObject vessels = doc.as<JsonObject>();
     for (JsonPair kv : vessels) {
         const char* key = kv.key().c_str();
@@ -952,41 +976,55 @@ void ais_fetch_targets(const char* server_ip, uint16_t server_port) {
         if (isnan(lat) || isnan(lon)) continue;
 
         // COG (Signal K stores radians)
-        float cog = 0;
+        float cog = NAN;
         if (nav.containsKey("courseOverGroundTrue")) {
             JsonVariant cogv = nav["courseOverGroundTrue"];
-            cog = convert_angle_rad(cogv.containsKey("value") ? cogv["value"].as<float>() : cogv.as<float>());
+            JsonVariantConst value = cogv.is<JsonObject>() ? cogv["value"].as<JsonVariantConst>()
+                                                         : cogv.as<JsonVariantConst>();
+            if (value.is<float>()) cog = value.as<float>() * RAD_TO_DEG;
         }
 
         // SOG (Signal K stores m/s)
-        float sog = 0;
+        float sog = NAN;
+        uint64_t speed_timestamp = 0;
+        const char* speed_source = "";
         if (nav.containsKey("speedOverGround")) {
             JsonVariant sogv = nav["speedOverGround"];
-            float sog_ms = sogv.containsKey("value") ? sogv["value"].as<float>() : sogv.as<float>();
-            sog = convert_speed(sog_ms);
+            JsonVariantConst value = sogv.is<JsonObject>() ? sogv["value"].as<JsonVariantConst>()
+                                                         : sogv.as<JsonVariantConst>();
+            if (value.is<float>()) sog = ais::speed_knots(value.as<float>());
+            speed_timestamp = ais::observation_time_ms(sogv["timestamp"] | "");
+            speed_source = sogv["$source"] | "";
         }
-
-        // Signal K keys need not contain MMSIs; each snapshot entry gets a
-        // unique internal id so unrelated keys cannot collapse into one target.
-        uint32_t mmsi = synthetic_id++;
-
-        if (!g_ais_store.update_position(mmsi, lat, lon, cog, sog, now_ms,
-                                         (float)g_nav_latitude, (float)g_nav_longitude, true)) continue;
-
+        if (!speed_timestamp) missing_freshness = true;
+        const char* name = nullptr;
         if (vessel.containsKey("name")) {
-            const char* nm = vessel["name"].is<const char*>() ? vessel["name"].as<const char*>() : NULL;
-            if (!nm && vessel["name"].containsKey("value"))
-                nm = vessel["name"]["value"].as<const char*>();
-            g_ais_store.update_name(mmsi, nm, now_ms);
+            name = vessel["name"].is<const char*>() ? vessel["name"].as<const char*>() : nullptr;
+            if (!name && vessel["name"].containsKey("value"))
+                name = vessel["name"]["value"].as<const char*>();
         }
+        if (!g_ais_store.update_snapshot(key, lat, lon, cog, sog, speed_timestamp,
+                                         speed_source, now_ms, (float)g_nav_latitude,
+                                         (float)g_nav_longitude, name))
+            Serial.printf("[AIS] snapshot target rejected (identity, metadata or capacity): %s\n", key);
     }
-
+    g_ais_store.end_snapshot();
     xSemaphoreGive(g_ais_mutex);
+    static uint32_t last_freshness_warning = 0;
+    if (missing_freshness && (!last_freshness_warning || now_ms - last_freshness_warning >= 60000)) {
+        Serial.println("[AIS] Missing/invalid SOG timestamp; no low-speed motion confirmation");
+        last_freshness_warning = now_ms;
+    }
 }
 
 // ─── N2K / NMEA0183 AIS target update ───────────────────────────────────────
 void ais_n2k_update_position(uint32_t mmsi, double lat, double lon,
                              double cog_deg, double sog_kn) {
+    ais_update_position_report(mmsi, lat, lon, cog_deg, sog_kn, 60);
+}
+
+void ais_update_position_report(uint32_t mmsi, double lat, double lon,
+                                double cog_deg, double sog_kn, uint8_t second) {
     // Filter own vessel by MMSI
     extern String saved_own_mmsi;
     if (saved_own_mmsi.length() > 0 && (uint32_t)saved_own_mmsi.toInt() == mmsi) return;
@@ -998,7 +1036,13 @@ void ais_n2k_update_position(uint32_t mmsi, double lat, double lon,
     }
     if (!xSemaphoreTake(g_ais_mutex, pdMS_TO_TICKS(50))) return;
     g_ais_store.update_position(mmsi, (float)lat, (float)lon, (float)cog_deg, (float)sog_kn,
-                                millis(), (float)g_nav_latitude, (float)g_nav_longitude);
+                                millis(), (float)g_nav_latitude, (float)g_nav_longitude, false, second);
+    xSemaphoreGive(g_ais_mutex);
+}
+
+void ais_reset_stream_motion() {
+    if (!g_ais_mutex || !xSemaphoreTake(g_ais_mutex, pdMS_TO_TICKS(50))) return;
+    g_ais_store.reset_stream_motion();
     xSemaphoreGive(g_ais_mutex);
 }
 

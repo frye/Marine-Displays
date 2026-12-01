@@ -10,13 +10,6 @@ using namespace ais_select;
 
 static bool near(float a, float b, float tol) { return fabsf(a - b) <= tol; }
 
-static void test_moving_threshold() {
-    assert(!is_moving(0.0f));
-    assert(!is_moving(0.2f));
-    assert(is_moving(0.21f));
-    assert(!is_moving(NAN));
-}
-
 static void test_cpa_head_on() {
     // Target 2 NM north, both closing at 5 kn: meet in 12 minutes.
     Cpa c = cpa_tcpa(0.0f, 2.0f, 0.0f, 5.0f, 180.0f, 5.0f);
@@ -86,7 +79,6 @@ static void test_hit_test() {
 }
 
 int main() {
-    test_moving_threshold();
     test_cpa_head_on();
     test_cpa_crossing();
     test_cpa_diverging_and_unknown();

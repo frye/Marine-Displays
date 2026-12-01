@@ -19,7 +19,7 @@ It features:
 - Graph display with the option for an additional data source & data retained while device is powered
 - Navigation Display with heading & Dual data fields
 - Position and Time display
-- AIS Radar display, with ranges from 0.1 to 20 NM including 0.25 NM. Vessels are blue when stationary, green when moving faster than 0.2 kn and orange when lost. Tap the "i" button in the bottom-right corner, or tap a vessel, to open the vessel info box: the selected vessel is bracketed in yellow, ◀ ▶ step through vessels nearest first, and the card shows name, range, bearing, SOG, COG, CPA, TCPA and n/N. × closes it again.
+- AIS Radar display, with ranges from 0.1 to 20 NM including 0.25 NM. A SOG report above 0.5 kn turns a vessel green and marks it UNDERWAY immediately. Speeds above 0.3 through 0.5 kn need two fresh reports for green; two reports at or below 0.2 kn turn it blue. Between thresholds it keeps its confirmed colour. Grey means motion is unconfirmed or SOG is unknown; orange means lost and takes priority over motion colours. Tap the "i" button in the bottom-right corner, or tap a vessel, to open the vessel info box: the selected vessel is bracketed in yellow, ◀ ▶ step through vessels nearest first, and the card shows name, range, bearing, SOG, COG, CPA, TCPA and n/N. × closes it again.
 - Dimming with night mode, display sleep options
 - Unit conversions
 - OTA updates
@@ -68,6 +68,10 @@ Build and upload instructions:
 2. Open the project root and run `pio run` then `pio run --target upload`.
 
 From the repository root, compile `tools\test_ais_range.cpp` with `ESP32-S3_Square_Display-NMEA\src` on the include path and run the resulting executable to check the AIS range settings. `tools\test_ais_select.cpp` is built the same way and checks the vessel info box selection, stepping, tap hit-testing and CPA/TCPA.
+
+Build `tools\test_ais_targets.cpp` with `src\ais_targets.cpp` and the same include path to check motion confirmation, source freshness and target lifetimes. Motion evidence is per vessel, not per redraw. A reading between thresholds interrupts a pending transition; a single spike at or below 0.5 kn cannot turn a stationary boat green. Missing SOG clears confirmation. Recovery after loss or an NMEA0183 reconnect starts a new confirmation sequence; the override above 0.5 kn still applies immediately. Slow Class B targets may take about three minutes between reports, so low-speed confirmation is not immediate. Blue means low observed speed, not proof that the boat is docked. Reported SOG and CPA/TCPA are not filtered by the colour classifier.
+
+Signal K polls retain history by vessel key and count only increasing speed timestamps, resetting confirmation when the speed source changes. Missing/invalid speed timestamps cannot confirm low-speed motion and produce a rate-limited diagnostic; the single-reading override above 0.5 kn still applies. Native AIS input rejects identical deliveries with the same valid UTC second within a minute. Without a usable source timestamp, native streams count decoded position messages; delayed replays cannot always be distinguished from fresh broadcasts. Internal target speeds remain in knots regardless of display units.
 
 ### Checking display refresh
 

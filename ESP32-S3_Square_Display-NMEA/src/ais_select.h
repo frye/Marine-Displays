@@ -8,11 +8,6 @@
 
 namespace ais_select {
 
-// Targets reporting more than this are drawn as moving.
-constexpr float MOVING_KN = 0.2f;
-
-inline bool is_moving(float sog_kn) { return isfinite(sog_kn) && sog_kn > MOVING_KN; }
-
 // Closest point of approach. Positions are the target's offset from own ship
 // in nautical miles (east, north); courses in degrees true, speeds in knots.
 struct Cpa {

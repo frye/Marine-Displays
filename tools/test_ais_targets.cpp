@@ -6,6 +6,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <initializer_list>
 
 using namespace ais;
 
@@ -162,6 +163,134 @@ static void test_revision_and_wraparound() {
     assert(s.revision() == r + 1);  // repeated identical names don't force a redraw
 }
 
+static void test_motion_confirmation_and_spikes() {
+    Target slots[2];
+    TargetStore s(slots, 2);
+    auto report = [&](float speed, uint32_t now) {
+        assert(s.update_position(1, OWN_LAT, OWN_LON, 90, speed, now, OWN_LAT, OWN_LON));
+        return find(s, 1)->motion;
+    };
+    assert(report(0, 0) == Motion::Unconfirmed);
+    assert(report(0.2f, 1000) == Motion::Stationary);
+    assert(report(0.5f, 2000) == Motion::Stationary); // override is strictly above 0.5
+    assert(report(0.1f, 3000) == Motion::Stationary);
+    assert(report(0.4f, 4000) == Motion::Stationary);
+    assert(report(0.3f, 5000) == Motion::Stationary); // exact upper boundary resets evidence
+    assert(report(0.4f, 6000) == Motion::Stationary);
+    assert(report(0.4f, 7000) == Motion::Moving);
+    assert(find(s, 1)->sog == 0.4f); // classification never substitutes the raw speed
+    assert(report(0.25f, 8000) == Motion::Moving);
+    assert(report(0.2f, 9000) == Motion::Moving);
+    assert(report(0.1f, 10000) == Motion::Stationary);
+    assert(report(NAN, 11000) == Motion::Unknown);
+    assert(report(0, 12000) == Motion::Unknown);
+    assert(report(0, 13000) == Motion::Stationary);
+    assert(report(-1, 14000) == Motion::Unknown);
+    assert(isnan(find(s, 1)->sog));
+    assert(report(INFINITY, 15000) == Motion::Unknown);
+    assert(report(0.4f, 16000) == Motion::Unknown);
+    assert(report(0.4f, 17000) == Motion::Moving);
+    assert(report(0.4f, 17000 + LOST_AFTER_MS) == Motion::Unconfirmed);
+    assert(report(0.4f, 18000 + LOST_AFTER_MS) == Motion::Moving);
+    s.reset_stream_motion();
+    assert(report(0.4f, 19000 + LOST_AFTER_MS) == Motion::Unconfirmed);
+    assert(report(0.51f, 20000 + LOST_AFTER_MS) == Motion::Moving);
+    assert(strcmp(motion_label(find(s, 1)->motion), "UNDERWAY") == 0);
+    assert(report(0, 21000 + LOST_AFTER_MS) == Motion::Moving);
+    assert(report(0, 22000 + LOST_AFTER_MS) == Motion::Stationary);
+}
+
+static void test_report_freshness_and_lifecycle() {
+    Target slots[1];
+    TargetStore s(slots, 1);
+    auto report = [&](uint32_t id, uint32_t now, uint8_t second) {
+        assert(s.update_position(id, OWN_LAT, OWN_LON, 90, 0.4f, now, NAN, NAN, false, second));
+    };
+    report(1, 1000, 1);
+    report(1, 1100, 1); // identifiable duplicate, not a second confirmation
+    assert(find(s, 1)->motion == Motion::Unconfirmed);
+    assert(s.update_name(1, "NAME", 1500));
+    assert(find(s, 1)->motion == Motion::Unconfirmed);
+    report(1, 2000, 2);
+    assert(find(s, 1)->motion == Motion::Moving);
+    report(2, 3000, 3); // replacing a slot must not inherit motion
+    assert(!find(s, 1) && find(s, 2)->motion == Motion::Unconfirmed);
+    report(2, 183000, 3); // same UTC second in a later minute is a new report
+    assert(find(s, 2)->motion == Motion::Moving);
+    report(2, 183000 + REMOVE_AFTER_MS, 4);
+    assert(find(s, 2)->motion == Motion::Unconfirmed);
+    s.clear();
+    uint32_t start = 0xFFFFFFFFu - 1000;
+    report(3, start, 1);
+    report(3, start + 2000, 2);
+    assert(find(s, 3)->motion == Motion::Moving);
+}
+
+static void test_snapshot_motion_and_identity() {
+    Target slots[4];
+    TargetStore s(slots, 4);
+    auto snap = [&](const char* key, float speed, uint64_t stamp, uint32_t now,
+                    const char* source = "ais.receiver") {
+        assert(s.update_snapshot(key, OWN_LAT, OWN_LON, 90, speed, stamp, source,
+                                 now, OWN_LAT, OWN_LON, "TEST"));
+    };
+    s.begin_snapshot();
+    snap("alpha", 0.4f, 1000, 0);
+    snap("bravo", 0, 1000, 0);
+    s.end_snapshot();
+    uint32_t alpha = s.at(0).mmsi, bravo = s.at(1).mmsi;
+    assert(alpha != bravo);
+    s.begin_snapshot();
+    snap("bravo", 0, 2000, 5000); // reversing enumeration does not swap histories
+    snap("alpha", 0.4f, 1000, 5000); // cached SOG does not confirm motion
+    s.end_snapshot();
+    assert(find(s, bravo)->motion == Motion::Stationary);
+    assert(find(s, alpha)->motion == Motion::Unconfirmed);
+    snap("alpha", 0.4f, 900, 6000); // older source observation does not confirm
+    assert(find(s, alpha)->motion == Motion::Unconfirmed);
+    snap("alpha", 0.4f, 2000, 10000);
+    assert(find(s, alpha)->motion == Motion::Moving);
+    snap("alpha", 0.4f, 3000, 15000, "ais.other");
+    assert(find(s, alpha)->motion == Motion::Unconfirmed);
+    snap("alpha", 0.4f, 4000, 20000, "ais.other");
+    assert(find(s, alpha)->motion == Motion::Moving);
+    snap("alpha", 0.4f, 0, 25000, "ais.other");
+    assert(find(s, alpha)->motion == Motion::Unconfirmed);
+    snap("alpha", NAN, 0, 30000);
+    assert(find(s, alpha)->motion == Motion::Unknown);
+    snap("alpha", 0.6f, 0, 31000);
+    assert(find(s, alpha)->motion == Motion::Moving);
+    // Removing a snapshot entry must not remove native stream entries.
+    add(s, 123456789, 0.1f, 31000);
+    s.begin_snapshot();
+    snap("alpha", 0, 5000, 35000);
+    snap("urn:mrn:imo:mmsi:123456789", 5, 6000, 35000);
+    s.end_snapshot();
+    assert(find(s, alpha) && !find(s, bravo));
+    assert(find(s, 123456789) && !find(s, 123456789)->snapshot);
+    assert(find(s, 123456789)->sog == 1); // native stream wins, no poll double-counting
+    char oversized[129];
+    memset(oversized, 'a', 128); oversized[128] = 0;
+    assert(!s.update_snapshot(oversized, OWN_LAT, OWN_LON, 0, 0, 1, "", 0, OWN_LAT, OWN_LON, ""));
+}
+
+static void test_speed_units_and_source_times() {
+    assert(fabsf(speed_knots(1) - 1.9438445f) < 0.00001f);
+    assert(speed_knots(0) == 0);
+    assert(isnan(speed_knots(NAN)) && isnan(speed_knots(-1)));
+    uint64_t t = observation_time_ms("2026-12-01T07:00:00.123Z");
+    assert(t > 0);
+    assert(t == observation_time_ms("2026-11-30T23:00:00.123-08:00"));
+    assert(t == observation_time_ms("2026-12-01T08:00:00.123+01:00"));
+    assert(observation_time_ms("2026-12-01T07:00:00Z") == t - 123);
+    assert(observation_time_ms("2026-12-01T07:00:00.123456Z") == t);
+    assert(observation_time_ms("2024-02-29T00:00:00Z") > 0);
+    for (const char* invalid : {"", "2026-02-29T00:00:00Z", "2026-12-01T25:00:00Z",
+                               "2026-12-01T07:00:00", "2026-12-01T07:00:00Zjunk",
+                               "2026-12-01T07:00:00.+01:00"})
+        assert(observation_time_ms(invalid) == 0);
+}
+
 int main() {
     test_lost_and_removed();
     test_slow_reporter_survives();
@@ -174,6 +303,10 @@ int main() {
     test_name_never_displaces_position();
     test_unknown_own_position_replaces_stalest();
     test_revision_and_wraparound();
+    test_motion_confirmation_and_spikes();
+    test_report_freshness_and_lifecycle();
+    test_snapshot_motion_and_identity();
+    test_speed_units_and_source_times();
     puts("AIS target store tests passed");
     return 0;
 }

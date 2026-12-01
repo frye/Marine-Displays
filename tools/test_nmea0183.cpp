@@ -17,11 +17,13 @@ struct Capture : Sink {
     std::map<Field, double> values;
     std::vector<AisReport> targets;
     std::string time;
+    unsigned ais_resets = 0;
     double lat = NAN, lon = NAN;
     void value(Field f, double v) override { values[f] = v; }
     void position(double la, double lo) override { lat = la; lon = lo; }
     void datetime(const char* iso) override { time = iso; }
     void ais(const AisReport& r) override { targets.push_back(r); }
+    void ais_reset() override { ++ais_resets; }
     void expect(Field f, double v) {
         if (!values.count(f)) {
             fprintf(stderr, "%s: missing value\n", mapping(f).path);
@@ -202,6 +204,7 @@ static std::string ais_payload(unsigned type, bool unavailable = false) {
         put(a ? 61 : 57, 28, static_cast<uint32_t>(unavailable ? 181 * 600000 : -10 * 600000));
         put(a ? 89 : 85, 27, unavailable ? 91 * 600000 : 50 * 600000);
         put(a ? 116 : 112, 12, unavailable ? 3600 : 1234);
+        put(a ? 137 : 133, 6, 42);
     }
     if (type == 5 || type == 19 || type == 24) {
         size_t start = type == 5 ? 112 : type == 19 ? 143 : 40;
@@ -217,6 +220,8 @@ static std::string ais_payload(unsigned type, bool unavailable = false) {
 }
 static void ais() {
     Capture c; Decoder d(c);
+    d.reset();
+    assert(c.ais_resets == 1);
     for (unsigned type : {1U, 2U, 3U, 18U, 19U, 24U}) {
         std::string p = ais_payload(type);
         raw(d, sentence("AIVDM,1,1,,A," + p + (type == 24 ? ",2" : ",0"), '!'));
@@ -225,6 +230,7 @@ static void ais() {
         if (type != 24) {
             assert(r.position && r.latitude == 50 && r.longitude == -10);
             assert(fabs(r.cog - 123.4) < 0.001 && r.sog == 7.2);
+            assert(r.second == 42);
         }
         if (type == 19 || type == 24) assert(std::string(r.name) == "TEST");
     }
