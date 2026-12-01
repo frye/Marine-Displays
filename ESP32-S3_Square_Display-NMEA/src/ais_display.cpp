@@ -24,13 +24,8 @@ struct PsramAllocatorAis {
 #define PLOT_RADIUS      210
 #define OWN_SHIP_SIZE     14
 #define TARGET_SIZE        8
-#define NM_TO_METRES   1852.0f
 #define DEG_TO_RAD     (M_PI / 180.0f)
 #define RAD_TO_DEG     (180.0f / M_PI)
-
-static const float range_nm[]  = { 0.1f, 0.5f, 1.0f, 2.0f, 5.0f, 10.0f, 20.0f };
-static const int   ring_count[] = {  5,    5,    5,    4,    5,    5,     4    };
-//  ring intervals:               0.02  0.1  0.2   0.5   1.0   2.0    5.0  NM
 
 // ─── AIS target data ─────────────────────────────────────────────────────────
 typedef struct {
@@ -241,17 +236,15 @@ void ais_display_update(int n, float own_lat, float own_lon,
     a_prev_tgt_count[n] = g_ais_target_count;
 
     // Range from config (repurpose graph_time_range field)
-    uint8_t range_idx = screen_configs[n].graph_time_range;
-    if (range_idx > 6) range_idx = 4;  // default 5 NM
-    float range = range_nm[range_idx];
-    float range_m = range * NM_TO_METRES;
+    const AisRangePreset* range = ais_range_preset(screen_configs[n].graph_time_range);
+    float range_m = range->nautical_miles * AIS_NM_TO_METRES;
 
     lv_color_t bg_col = parse_color(screen_configs[n].number_bg_color[0]
                                      ? screen_configs[n].number_bg_color : "#001020");
     lv_canvas_fill_bg(a_canvas[n], bg_col, LV_OPA_COVER);
 
     // ── Range rings (per-range count for clean round intervals) ──────────────
-    int n_rings = ring_count[range_idx];
+    int n_rings = range->ring_count;
     lv_color_t ring_col = lv_color_make(40, 80, 40);
     for (int r = 1; r <= n_rings; r++) {
         int ring_r = (PLOT_RADIUS * r) / n_rings;
@@ -311,7 +304,8 @@ void ais_display_update(int n, float own_lat, float own_lon,
 
             float dist_m = haversine_m(own_lat, own_lon,
                                        g_ais_targets[t].lat, g_ais_targets[t].lon);
-            if (dist_m > range_m) continue;
+            float range_fraction;
+            if (!ais_range_project(dist_m, range_m, &range_fraction)) continue;
 
             float brg = bearing_deg(own_lat, own_lon,
                                     g_ais_targets[t].lat, g_ais_targets[t].lon);
@@ -319,7 +313,7 @@ void ais_display_update(int n, float own_lat, float own_lon,
             float ref_rot = isnan(ref_hdg) ? 0.0f : ref_hdg;
             float rel_brg = brg - ref_rot;
             float rel_rad = rel_brg * DEG_TO_RAD;
-            float r_px = (dist_m / range_m) * PLOT_RADIUS;
+            float r_px = range_fraction * PLOT_RADIUS;
             int tx = DISPLAY_CX + (int)(r_px * sinf(rel_rad));
             int ty = DISPLAY_CY - (int)(r_px * cosf(rel_rad));
 
@@ -363,9 +357,7 @@ void ais_display_update(int n, float own_lat, float own_lon,
 
     // ── Update info labels ───────────────────────────────────────────────────
     if (a_range_lbl[n]) {
-        char buf[32];
-        snprintf(buf, sizeof(buf), range >= 1.0f ? "%.0f NM" : "%.1f NM", range);
-        lv_label_set_text(a_range_lbl[n], buf);
+        lv_label_set_text(a_range_lbl[n], range->label);
     }
     if (a_sog_lbl[n]) {
         char buf[24];

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ais_range_presets.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -9,18 +11,6 @@ extern "C" {
 
 // Maximum number of AIS targets to track and render
 #define AIS_MAX_TARGETS 20
-
-// AIS range presets (nautical miles) — stored in ScreenConfig.graph_time_range
-// (repurposed for AIS when display_type == DISPLAY_TYPE_AIS)
-typedef enum {
-    AIS_RANGE_0_1NM = 0,  // 0.1 NM
-    AIS_RANGE_0_5NM = 1,  // 0.5 NM
-    AIS_RANGE_1NM   = 2,  // 1 NM
-    AIS_RANGE_2NM   = 3,  // 2 NM
-    AIS_RANGE_5NM   = 4,  // 5 NM
-    AIS_RANGE_10NM  = 5,  // 10 NM
-    AIS_RANGE_20NM  = 6   // 20 NM
-} AisRange;
 
 // Create the AIS radar display on the given screen (screen_num 0-4).
 void ais_display_create(int screen_num);

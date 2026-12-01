@@ -19,7 +19,7 @@ It features:
 - Graph display with the option for an additional data source & data retained while device is powered
 - Navigation Display with heading & Dual data fields
 - Position and Time display
-- AIS Radar display
+- AIS Radar display, with ranges from 0.1 to 20 NM including 0.25 NM
 - Dimming with night mode, display sleep options
 - Unit conversions
 - OTA updates
@@ -66,6 +66,8 @@ Contents:
 Build and upload instructions:
 1. Install PlatformIO and required toolchains.
 2. Open the project root and run `pio run` then `pio run --target upload`.
+
+From the repository root, compile `tools\test_ais_range.cpp` with `ESP32-S3_Square_Display-NMEA\src` on the include path and run the resulting executable to check the AIS range settings.
 
 See the main project root for full source code and assets.
 
