@@ -9,8 +9,9 @@ extern "C" {
 #include "lvgl.h"
 #include <stdint.h>
 
-// Maximum number of AIS targets to track and render
-#define AIS_MAX_TARGETS 20
+// Maximum number of AIS targets to track. When full, the target furthest from
+// own ship is dropped (see ais_targets.h).
+#define AIS_MAX_TARGETS 150
 
 // Create the AIS radar display on the given screen (screen_num 0-4).
 void ais_display_create(int screen_num);

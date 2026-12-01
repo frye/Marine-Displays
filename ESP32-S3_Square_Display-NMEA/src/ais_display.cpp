@@ -1,6 +1,7 @@
 #include "psram_alloc.h"
 #include "ais_display.h"
-#include <nmea0183_network.h>
+#include "ais_targets.h"
+#include "signalk_config.h"
 #include "ui.h"
 #include "screen_config_c_api.h"
 #include "unit_convert.h"
@@ -24,23 +25,18 @@ struct PsramAllocatorAis {
 #define PLOT_RADIUS      210
 #define OWN_SHIP_SIZE     14
 #define TARGET_SIZE        8
-#define DEG_TO_RAD     (M_PI / 180.0f)
-#define RAD_TO_DEG     (180.0f / M_PI)
 
 // ─── AIS target data ─────────────────────────────────────────────────────────
-typedef struct {
-    float lat, lon;     // degrees
-    float cog;          // degrees true
-    float sog;          // knots
-    char  name[21];
-    char  mmsi[12];
-    bool  valid;
-    uint32_t stream_seen; // Only NMEA0183 positions expire through this timestamp.
-} AisTarget;
-
-static AisTarget* g_ais_targets = psram_array<AisTarget>(AIS_MAX_TARGETS);  // PSRAM, see psram_alloc.h
-static int        g_ais_target_count = 0;
+static ais::TargetStore g_ais_store(psram_array<ais::Target>(AIS_MAX_TARGETS), AIS_MAX_TARGETS);  // PSRAM, see psram_alloc.h
 static SemaphoreHandle_t g_ais_mutex = NULL;
+
+// Snapshot taken under the mutex so the canvas can be drawn without holding it.
+typedef struct {
+    float lat, lon, cog;
+    bool  lost;
+    char  name[21];
+} AisDrawTarget;
+static AisDrawTarget* g_ais_draw = psram_array<AisDrawTarget>(AIS_MAX_TARGETS);
 static unsigned long g_ais_last_fetch = 0;
 static int           g_ais_fail_count = 0;
 static bool          g_ais_self_key_failed = false;
@@ -60,7 +56,8 @@ static lv_obj_t*   a_tgt_lbl[NUM_SCREENS]   = {};
 static unsigned long a_last_redraw[NUM_SCREENS]    = {};
 static float         a_prev_cog[NUM_SCREENS]       = {NAN,NAN,NAN,NAN,NAN};
 static float         a_prev_sog[NUM_SCREENS]       = {NAN,NAN,NAN,NAN,NAN};
-static int           a_prev_tgt_count[NUM_SCREENS] = {};
+static uint32_t      a_prev_revision[NUM_SCREENS]  = {};
+static bool          a_force_redraw[NUM_SCREENS]   = {};
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 static lv_obj_t* screen_obj(int n) {
@@ -132,6 +129,10 @@ void ais_display_create(int n) {
     ais_display_destroy(n);
 
     if (!g_ais_mutex) g_ais_mutex = xSemaphoreCreateMutex();
+    if (!g_ais_mutex || !g_ais_store.capacity() || !g_ais_draw) {
+        Serial.println("[AIS] target store, snapshot or mutex allocation failed");
+        return;
+    }
 
     lv_obj_t* scr = screen_obj(n);
     if (!scr) return;
@@ -208,7 +209,7 @@ void ais_display_create(int n) {
     a_last_redraw[n]    = 0;
     a_prev_cog[n]       = NAN;
     a_prev_sog[n]       = NAN;
-    a_prev_tgt_count[n] = -1;
+    a_force_redraw[n]   = true;
 
     Serial.printf("[AIS] Display created on screen %d\n", n);
 }
@@ -219,21 +220,46 @@ void ais_display_update(int n, float own_lat, float own_lon,
     if (n < 0 || n >= NUM_SCREENS) return;
     if (!a_canvas[n] || !a_cbuf[n]) return;
 
-    // Rate-limit canvas redraws — AIS data only updates every 5 s.
-    // Also skip if nothing changed to avoid flicker.
+    // Rate-limit canvas redraws. Own-ship changes redraw at once; target
+    // updates arrive several times a second, so they redraw at most every
+    // second, and a periodic redraw picks up lost/expired transitions.
     // NOTE: a_last_redraw / a_prev_* are module-scope so ais_display_create()
     // can reset them to force a redraw after a destroy+create cycle.
-    unsigned long now = millis();
-    bool data_changed = (g_ais_target_count != a_prev_tgt_count[n])
-                     || (isnan(own_cog) != isnan(a_prev_cog[n]))
+    bool own_changed = (isnan(own_cog) != isnan(a_prev_cog[n]))
                      || (!isnan(own_cog) && fabsf(own_cog - a_prev_cog[n]) > 0.5f)
                      || (isnan(own_sog) != isnan(a_prev_sog[n]))
                      || (!isnan(own_sog) && fabsf(own_sog - a_prev_sog[n]) > 0.05f);
-    if (!data_changed && (now - a_last_redraw[n] < 2000)) return;
+    // Snapshot targets first. If the lock is busy, keep the previous frame
+    // and try again on the next call instead of drawing an empty radar.
+    if (!g_ais_mutex || !xSemaphoreTake(g_ais_mutex, pdMS_TO_TICKS(20))) return;
+    unsigned long now = millis();
+    unsigned long since = now - a_last_redraw[n];
+    bool targets_changed = g_ais_store.revision() != a_prev_revision[n];
+    if (!a_force_redraw[n] && !own_changed && !(targets_changed && since >= 1000) && since < 2000) {
+        xSemaphoreGive(g_ais_mutex);
+        return;
+    }
+    g_ais_store.prune(now);
+    uint32_t revision = g_ais_store.revision();
+    int draw_count = 0;
+    for (size_t t = 0; t < g_ais_store.capacity() && g_ais_draw; t++) {
+        const ais::Target& tgt = g_ais_store.at(t);
+        ais::State st = g_ais_store.state(tgt, now);
+        if (st == ais::State::Expired || !tgt.has_position) continue;
+        AisDrawTarget& d = g_ais_draw[draw_count++];
+        d.lat = tgt.lat;
+        d.lon = tgt.lon;
+        d.cog = tgt.cog;
+        d.lost = st == ais::State::Lost;
+        memcpy(d.name, tgt.name, sizeof(d.name));
+    }
+    xSemaphoreGive(g_ais_mutex);
+
     a_last_redraw[n]    = now;
     a_prev_cog[n]       = own_cog;
     a_prev_sog[n]       = own_sog;
-    a_prev_tgt_count[n] = g_ais_target_count;
+    a_prev_revision[n]  = revision;
+    a_force_redraw[n]   = false;
 
     // Range from config (repurpose graph_time_range field)
     const AisRangePreset* range = ais_range_preset(screen_configs[n].graph_time_range);
@@ -296,63 +322,51 @@ void ais_display_update(int n, float own_lat, float own_lon,
 
     // ── AIS targets ──────────────────────────────────────────────────────────
     int visible_count = 0;
-    if (g_ais_mutex && xSemaphoreTake(g_ais_mutex, pdMS_TO_TICKS(20))) {
-        for (int t = 0; t < g_ais_target_count && t < AIS_MAX_TARGETS; t++) {
-            if (!g_ais_targets[t].valid || !isfinite(g_ais_targets[t].lat) || !isfinite(g_ais_targets[t].lon)) continue;
-            if (g_ais_targets[t].stream_seen && millis() - g_ais_targets[t].stream_seen > 120000) continue;
-            if (isnan(own_lat) || isnan(own_lon)) continue;
+    float ref_rot = isnan(ref_hdg) ? 0.0f : ref_hdg;  // head-up uses heading, falls back to COG
+    for (int t = 0; t < draw_count && !isnan(own_lat) && !isnan(own_lon); t++) {
+        const AisDrawTarget& tgt = g_ais_draw[t];
+        float dist_m = haversine_m(own_lat, own_lon, tgt.lat, tgt.lon);
+        float range_fraction;
+        if (!ais_range_project(dist_m, range_m, &range_fraction)) continue;
 
-            float dist_m = haversine_m(own_lat, own_lon,
-                                       g_ais_targets[t].lat, g_ais_targets[t].lon);
-            float range_fraction;
-            if (!ais_range_project(dist_m, range_m, &range_fraction)) continue;
+        float brg = bearing_deg(own_lat, own_lon, tgt.lat, tgt.lon);
+        float rel_rad = (brg - ref_rot) * DEG_TO_RAD;
+        float r_px = range_fraction * PLOT_RADIUS;
+        int tx = DISPLAY_CX + (int)(r_px * sinf(rel_rad));
+        int ty = DISPLAY_CY - (int)(r_px * cosf(rel_rad));
 
-            float brg = bearing_deg(own_lat, own_lon,
-                                    g_ais_targets[t].lat, g_ais_targets[t].lon);
-            // Head-up rotation uses heading (falls back to COG)
-            float ref_rot = isnan(ref_hdg) ? 0.0f : ref_hdg;
-            float rel_brg = brg - ref_rot;
-            float rel_rad = rel_brg * DEG_TO_RAD;
-            float r_px = range_fraction * PLOT_RADIUS;
-            int tx = DISPLAY_CX + (int)(r_px * sinf(rel_rad));
-            int ty = DISPLAY_CY - (int)(r_px * cosf(rel_rad));
+        // Target COG relative to screen (head-up)
+        float ta = ((isfinite(tgt.cog) ? tgt.cog : 0.0f) - ref_rot) * DEG_TO_RAD;
 
-            // Target COG relative to screen (head-up)
-            float tgt_cog = (isfinite(g_ais_targets[t].cog) ? g_ais_targets[t].cog : 0.0f) - ref_rot;
-            float ta = tgt_cog * DEG_TO_RAD;
+        // Lost targets (no position for 6 min) are drawn orange until removed.
+        lv_color_t tgt_col = tgt.lost ? lv_color_make(255, 140, 0) : lv_color_make(0, 180, 255);
+        // Bow
+        int bx = tx + (int)(TARGET_SIZE * sinf(ta));
+        int by = ty - (int)(TARGET_SIZE * cosf(ta));
+        // Port
+        int plx = tx + (int)(TARGET_SIZE * 0.5f * sinf(ta + 2.4f));
+        int ply = ty - (int)(TARGET_SIZE * 0.5f * cosf(ta + 2.4f));
+        // Starboard
+        int srx = tx + (int)(TARGET_SIZE * 0.5f * sinf(ta - 2.4f));
+        int sry = ty - (int)(TARGET_SIZE * 0.5f * cosf(ta - 2.4f));
 
-            lv_color_t tgt_col = lv_color_make(0, 180, 255);
-            // Bow
-            int bx = tx + (int)(TARGET_SIZE * sinf(ta));
-            int by = ty - (int)(TARGET_SIZE * cosf(ta));
-            // Port
-            int plx = tx + (int)(TARGET_SIZE * 0.5f * sinf(ta + 2.4f));
-            int ply = ty - (int)(TARGET_SIZE * 0.5f * cosf(ta + 2.4f));
-            // Starboard
-            int srx = tx + (int)(TARGET_SIZE * 0.5f * sinf(ta - 2.4f));
-            int sry = ty - (int)(TARGET_SIZE * 0.5f * cosf(ta - 2.4f));
+        canvas_line(a_canvas[n], bx, by, plx, ply, tgt_col);
+        canvas_line(a_canvas[n], plx, ply, srx, sry, tgt_col);
+        canvas_line(a_canvas[n], srx, sry, bx, by, tgt_col);
 
-            canvas_line(a_canvas[n], bx, by, plx, ply, tgt_col);
-            canvas_line(a_canvas[n], plx, ply, srx, sry, tgt_col);
-            canvas_line(a_canvas[n], srx, sry, bx, by, tgt_col);
-
-            // Name label for close targets
-            if (dist_m < range_m * 0.5f) {
-                const char* label = g_ais_targets[t].name[0] ? g_ais_targets[t].name
-                                                              : g_ais_targets[t].mmsi;
-                lv_draw_label_dsc_t lbl_dsc;
-                lv_draw_label_dsc_init(&lbl_dsc);
-                lbl_dsc.color = lv_color_make(0, 150, 220);
-                lbl_dsc.font = &inter_16;
-                lv_point_t lbl_size;
-                lv_txt_get_size(&lbl_size, label, lbl_dsc.font, 0, 0, 200, LV_TEXT_FLAG_NONE);
-                lv_canvas_draw_text(a_canvas[n],
-                    tx - lbl_size.x / 2, ty + TARGET_SIZE + 2,
-                    lbl_size.x + 4, &lbl_dsc, label);
-            }
-            visible_count++;
+        // Name label for close targets; unnamed targets get no label.
+        if (tgt.name[0] && dist_m < range_m * 0.5f) {
+            lv_draw_label_dsc_t lbl_dsc;
+            lv_draw_label_dsc_init(&lbl_dsc);
+            lbl_dsc.color = tgt.lost ? lv_color_make(220, 120, 0) : lv_color_make(0, 150, 220);
+            lbl_dsc.font = &inter_16;
+            lv_point_t lbl_size;
+            lv_txt_get_size(&lbl_size, tgt.name, lbl_dsc.font, 0, 0, 200, LV_TEXT_FLAG_NONE);
+            lv_canvas_draw_text(a_canvas[n],
+                tx - lbl_size.x / 2, ty + TARGET_SIZE + 2,
+                lbl_size.x + 4, &lbl_dsc, tgt.name);
         }
-        xSemaphoreGive(g_ais_mutex);
+        if (!tgt.lost) visible_count++;
     }
 
     // ── Update info labels ───────────────────────────────────────────────────
@@ -416,6 +430,10 @@ void ais_fetch_targets(const char* server_ip, uint16_t server_port) {
     g_ais_last_fetch = now;
 
     if (!g_ais_mutex) g_ais_mutex = xSemaphoreCreateMutex();
+    if (!g_ais_mutex) {
+        Serial.println("[AIS] mutex allocation failed");
+        return;
+    }
 
     // Fetch own vessel identifier from Signal K (e.g. "vessels.urn:mrn:imo:mmsi:123456789")
     // Cache it — it never changes during a session.
@@ -468,7 +486,10 @@ void ais_fetch_targets(const char* server_ip, uint16_t server_port) {
 
     if (!xSemaphoreTake(g_ais_mutex, pdMS_TO_TICKS(100))) return;
 
-    g_ais_target_count = 0;
+    // Signal K keeps its own vessel list and ages it, so mirror each poll.
+    g_ais_store.clear();
+    uint32_t now_ms = millis();
+    uint32_t synthetic_id = 1000000000UL;  // unique within this replacement snapshot
     JsonObject vessels = doc.as<JsonObject>();
     for (JsonPair kv : vessels) {
         const char* key = kv.key().c_str();
@@ -494,89 +515,40 @@ void ais_fetch_targets(const char* server_ip, uint16_t server_port) {
         }
         if (isnan(lat) || isnan(lon)) continue;
 
-        AisTarget& tgt = g_ais_targets[g_ais_target_count];
-        tgt.lat = lat;
-        tgt.lon = lon;
-        tgt.valid = true;
-
         // COG (Signal K stores radians)
-        tgt.cog = 0;
+        float cog = 0;
         if (nav.containsKey("courseOverGroundTrue")) {
             JsonVariant cogv = nav["courseOverGroundTrue"];
-            tgt.cog = convert_angle_rad(cogv.containsKey("value") ? cogv["value"].as<float>() : cogv.as<float>());
+            cog = convert_angle_rad(cogv.containsKey("value") ? cogv["value"].as<float>() : cogv.as<float>());
         }
 
         // SOG (Signal K stores m/s)
-        tgt.sog = 0;
+        float sog = 0;
         if (nav.containsKey("speedOverGround")) {
             JsonVariant sogv = nav["speedOverGround"];
             float sog_ms = sogv.containsKey("value") ? sogv["value"].as<float>() : sogv.as<float>();
-            tgt.sog = convert_speed(sog_ms);
+            sog = convert_speed(sog_ms);
         }
 
-        // Vessel name
-        tgt.name[0] = '\0';
+        // Signal K keys need not contain MMSIs; each snapshot entry gets a
+        // unique internal id so unrelated keys cannot collapse into one target.
+        uint32_t mmsi = synthetic_id++;
+
+        if (!g_ais_store.update_position(mmsi, lat, lon, cog, sog, now_ms,
+                                         (float)g_nav_latitude, (float)g_nav_longitude, true)) continue;
+
         if (vessel.containsKey("name")) {
             const char* nm = vessel["name"].is<const char*>() ? vessel["name"].as<const char*>() : NULL;
             if (!nm && vessel["name"].containsKey("value"))
                 nm = vessel["name"]["value"].as<const char*>();
-            if (nm) { strncpy(tgt.name, nm, 20); tgt.name[20] = '\0'; }
+            g_ais_store.update_name(mmsi, nm, now_ms);
         }
-
-        // MMSI
-        tgt.mmsi[0] = '\0';
-        if (vessel.containsKey("mmsi")) {
-            const char* m = vessel["mmsi"].as<const char*>();
-            if (m) { strncpy(tgt.mmsi, m, 11); tgt.mmsi[11] = '\0'; }
-        } else if (strlen(key) <= 11) {
-            strncpy(tgt.mmsi, key, 11);
-            tgt.mmsi[11] = '\0';
-        }
-
-        g_ais_target_count++;
-        if (g_ais_target_count >= AIS_MAX_TARGETS) break;
     }
 
     xSemaphoreGive(g_ais_mutex);
 }
 
-// ─── N2K AIS target update (called from NMEA 2000 PGN handlers) ─────────────
-// Find target by MMSI, or allocate a new slot.  Returns index, or -1 if full.
-static int ais_find_or_alloc(uint32_t mmsi) {
-    char mmsi_str[12];
-    snprintf(mmsi_str, sizeof(mmsi_str), "%lu", (unsigned long)mmsi);
-    // Search existing
-    for (int i = 0; i < g_ais_target_count; i++) {
-        if (g_ais_targets[i].valid && strcmp(g_ais_targets[i].mmsi, mmsi_str) == 0)
-            return i;
-    }
-    // Allocate new
-    if (g_ais_target_count < AIS_MAX_TARGETS) {
-        int idx = g_ais_target_count++;
-        memset(&g_ais_targets[idx], 0, sizeof(AisTarget));
-        g_ais_targets[idx].lat = NAN;
-        g_ais_targets[idx].lon = NAN;
-        g_ais_targets[idx].cog = NAN;
-        g_ais_targets[idx].sog = NAN;
-        strncpy(g_ais_targets[idx].mmsi, mmsi_str, 11);
-        g_ais_targets[idx].mmsi[11] = '\0';
-        g_ais_targets[idx].valid = true;
-        return idx;
-    }
-    if (nmea0183::enabled()) {
-        int oldest = 0;
-        for (int i = 1; i < AIS_MAX_TARGETS; ++i)
-            if (millis() - g_ais_targets[i].stream_seen > millis() - g_ais_targets[oldest].stream_seen) oldest = i;
-        auto& target = g_ais_targets[oldest];
-        memset(&target, 0, sizeof(target));
-        strcpy(target.mmsi, mmsi_str);
-        target.lat = target.lon = target.cog = target.sog = NAN;
-        target.valid = true;
-        return oldest;
-    }
-    return -1;
-}
-
+// ─── N2K / NMEA0183 AIS target update ───────────────────────────────────────
 void ais_n2k_update_position(uint32_t mmsi, double lat, double lon,
                              double cog_deg, double sog_kn) {
     // Filter own vessel by MMSI
@@ -584,15 +556,13 @@ void ais_n2k_update_position(uint32_t mmsi, double lat, double lon,
     if (saved_own_mmsi.length() > 0 && (uint32_t)saved_own_mmsi.toInt() == mmsi) return;
 
     if (!g_ais_mutex) g_ais_mutex = xSemaphoreCreateMutex();
-    if (!xSemaphoreTake(g_ais_mutex, pdMS_TO_TICKS(50))) return;
-    int idx = ais_find_or_alloc(mmsi);
-    if (idx >= 0) {
-        g_ais_targets[idx].lat = (float)lat;
-        g_ais_targets[idx].lon = (float)lon;
-        g_ais_targets[idx].cog = (float)cog_deg;
-        g_ais_targets[idx].sog = (float)sog_kn;
-        if (nmea0183::enabled()) g_ais_targets[idx].stream_seen = millis();
+    if (!g_ais_mutex) {
+        Serial.println("[AIS] mutex allocation failed");
+        return;
     }
+    if (!xSemaphoreTake(g_ais_mutex, pdMS_TO_TICKS(50))) return;
+    g_ais_store.update_position(mmsi, (float)lat, (float)lon, (float)cog_deg, (float)sog_kn,
+                                millis(), (float)g_nav_latitude, (float)g_nav_longitude);
     xSemaphoreGive(g_ais_mutex);
 }
 
@@ -603,11 +573,11 @@ void ais_n2k_update_name(uint32_t mmsi, const char* name) {
     if (saved_own_mmsi.length() > 0 && (uint32_t)saved_own_mmsi.toInt() == mmsi) return;
 
     if (!g_ais_mutex) g_ais_mutex = xSemaphoreCreateMutex();
-    if (!xSemaphoreTake(g_ais_mutex, pdMS_TO_TICKS(50))) return;
-    int idx = ais_find_or_alloc(mmsi);
-    if (idx >= 0) {
-        strncpy(g_ais_targets[idx].name, name, 20);
-        g_ais_targets[idx].name[20] = '\0';
+    if (!g_ais_mutex) {
+        Serial.println("[AIS] mutex allocation failed");
+        return;
     }
+    if (!xSemaphoreTake(g_ais_mutex, pdMS_TO_TICKS(50))) return;
+    g_ais_store.update_name(mmsi, name, millis());
     xSemaphoreGive(g_ais_mutex);
 }
