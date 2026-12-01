@@ -34,6 +34,16 @@ struct AisPlot {
     }
 };
 
+// Own COG/SOG used by the AIS info box for CPA/TCPA. Not part of AisPlot
+// because they don't move anything on the head-up radar.
+struct OwnVelocity {
+    float cog, sog;
+
+    bool differs(const OwnVelocity& previous) const {
+        return angle_changed(cog, previous.cog) || changed(sog, previous.sog);
+    }
+};
+
 struct AnchorPlot {
     float lat, lon, cog, anchor_lat, anchor_lon, radius;
     bool armed;

@@ -66,6 +66,7 @@ static lv_obj_t*   a_tgt_lbl[NUM_SCREENS]   = {};
 static unsigned long a_last_redraw[NUM_SCREENS]    = {};
 static display_refresh::Gate a_visual_gate[NUM_SCREENS];
 static display_refresh::AisPlot a_prev_plot[NUM_SCREENS] = {};
+static display_refresh::OwnVelocity a_card_vel[NUM_SCREENS] = {};  // last shown in the card
 static uint32_t      a_prev_revision[NUM_SCREENS]  = {};
 static int           a_prev_lost_count[NUM_SCREENS] = {};
 static bool          a_force_redraw[NUM_SCREENS]   = {};
@@ -610,6 +611,10 @@ void ais_display_update(int n, float own_lat, float own_lon,
         own_lat, own_lon, ref_hdg, screen_configs[n].graph_time_range
     };
     bool own_changed = plot.differs(a_prev_plot[n]);
+    // CPA/TCPA depend on own COG/SOG; refresh the card when they change. The
+    // radar items stay the same, so the repaint below has nothing to redraw.
+    display_refresh::OwnVelocity vel = {own_cog, own_sog};
+    bool card_stale = a_info[n].open && vel.differs(a_card_vel[n]);
 
     // Snapshot targets first. If the lock is busy, keep the previous frame
     // and try again on the next call instead of drawing an empty radar.
@@ -625,7 +630,7 @@ void ais_display_update(int n, float own_lat, float own_lon,
     }
     bool targets_changed = g_ais_store.revision() != a_prev_revision[n]
                         || lost_count != a_prev_lost_count[n];
-    if (!a_force_redraw[n] && !a_ui_dirty[n] && !own_changed
+    if (!a_force_redraw[n] && !a_ui_dirty[n] && !own_changed && !card_stale
         && !(targets_changed && since >= 1000)) {
         xSemaphoreGive(g_ais_mutex);
         return;
@@ -818,6 +823,7 @@ void ais_display_update(int n, float own_lat, float own_lon,
     if (info.open) {
         int rank = sel >= 0 ? ais_select::find(plotted, plot_count, sel_mmsi) + 1 : 0;
         ais_card_update(n, src, rank, (int)plot_count, own_lat, own_lon, own_cog, own_sog);
+        a_card_vel[n] = vel;
     }
     a_plotted_count[n] = plotted ? plot_count : 0;
     ais_info_show(n);
