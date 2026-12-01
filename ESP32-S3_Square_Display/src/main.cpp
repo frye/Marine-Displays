@@ -16,8 +16,6 @@ bool test_mode = false;
 #include "ui.h"
 #include "ui_Settings.h"
 #include "signalk_config.h"
-#include "nmea0183_input.h"
-#include <nmea0183_network.h>
 #include "screen_config_c_api.h"
 #include "network_setup.h"
 #include "gauge_config.h"
@@ -869,7 +867,7 @@ extern "C" void update_needles_for_screen(int screen_num) {
         // AIS radar display — fetch targets from Signal K REST API, then redraw
         String sk_ip = get_signalk_server_ip();
         uint16_t sk_port = get_signalk_server_port();
-        if (!nmea0183::enabled()) ais_fetch_targets(sk_ip.c_str(), sk_port);
+        ais_fetch_targets(sk_ip.c_str(), sk_port);
         // Own-boat nav data: COG/SOG from Signal K (radians/m→s → degrees/knots)
         float own_cog_rad = get_sensor_value_by_path("navigation.courseOverGroundTrue");
         float own_sog_ms  = get_sensor_value_by_path("navigation.speedOverGround");
@@ -1328,9 +1326,7 @@ void setup() {
     Serial.println("'");
     Serial.flush();
     
-    if (nmea0183::enabled()) {
-        if (!start_nmea0183_input()) Serial.println("[NMEA0183] Input not started; see Network status");
-    } else if (sk_ip.length() > 0 && is_wifi_connected()) {
+    if (sk_ip.length() > 0 && is_wifi_connected()) {
         Serial.println("Starting Signal K...");
         Serial.flush();
         enable_signalk("", "", sk_ip.c_str(), get_signalk_server_port());
@@ -1350,7 +1346,6 @@ void setup() {
 }
 
 void loop() {
-    poll_nmea0183_input();
     wifi_keepalive();
     {   // Log any web request that holds up the display for over a second
         uint32_t t0 = millis();
@@ -1461,8 +1456,8 @@ void loop() {
         
         rotate_needle(needle_angle);
         rotate_lower_needle(lower_needle_angle);
-    } else if (!nmea0183::enabled() || !is_signalk_ws_paused()) {
-        // Use values from the selected input (automatically updated by background task)
+    } else {
+        // Use values from Signal K (automatically updated by background task)
         // Update needles every 100ms for smooth operation
         unsigned long now = millis();
         if (now - last_needle_update >= 100) {

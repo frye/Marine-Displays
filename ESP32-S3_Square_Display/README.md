@@ -4,18 +4,6 @@ Feb 2026
 ESP32 customisable display using data from SignalK. 
 ------------------------------
 
-### NMEA0183 over TCP/UDP
-
-In **Network Setup**, select **TCP client (NMEA0183)** or **UDP listener
-(NMEA0183)** instead of Signal K, enter the endpoint/listening port, and choose
-**Save & Reboot**. TCP accepts a reachable hostname such as
-`remote.rdsensing.com` and your assigned relay port for a forwarded DataHub
-stream. No Signal K server is needed in this mode.
-
-See the [shared sentence/path and XDR reference](../docs/nmea0183.md) for
-supported readings, AIS, source selection, and limitations. Keep the repository's
-`shared` directory alongside this project when building.
-
 It features:
 - Customisable background images,
 - Custom icons, 

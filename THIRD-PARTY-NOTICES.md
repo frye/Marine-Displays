@@ -12,9 +12,5 @@ Marine Displays is licensed under the PolyForm Noncommercial License 1.0.0 (see 
 | [Arduino core for ESP32](https://github.com/espressif/arduino-esp32) by Espressif | Framework | LGPL-2.1 |
 | [ESP Web Tools](https://github.com/esphome/esp-web-tools) by ESPHome | Browser installer (loaded by the installer page) | Apache-2.0 |
 | [Signal K logo](https://github.com/SignalK/signalk-server) | Installer page badge | Apache-2.0 |
-| [ESP-EMU](https://github.com/espressif/esp-emulator) by Espressif (downloaded separately by the simulator) | Browser ESP32-S3 instruction and peripheral emulation; bundled protocol bindings | Apache-2.0 |
-| [aiohttp](https://github.com/aio-libs/aiohttp) | Local simulator HTTP and WebSocket bridge | Apache-2.0 |
-| [ESP-IDF NVS partition generator](https://github.com/espressif/esp-idf/tree/master/components/nvs_flash/nvs_partition_generator) | Simulator-only initial settings image | Apache-2.0 |
-| [pyfatfs](https://github.com/nathanhi/pyfatfs) | Simulator SD card formatting | MIT |
 
 The full text of each licence is in the linked project.

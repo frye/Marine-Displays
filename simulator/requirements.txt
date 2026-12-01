@@ -1,3 +1,0 @@
-aiohttp>=3.13,<4
-esp-idf-nvs-partition-gen==0.4.0
-pyfatfs==1.1.0

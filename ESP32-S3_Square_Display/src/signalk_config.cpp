@@ -1,5 +1,4 @@
 #include "signalk_config.h"
-#include <nmea0183_network.h>
 #include "network_setup.h"
 #include "screen_config_c_api.h"
 #include <WiFi.h>
@@ -180,7 +179,6 @@ static void flush_outgoing() {
 
 // Public enqueue wrapper (declared in header)
 void enqueue_signalk_message(const String &msg) {
-    if (nmea0183::enabled()) return;
     if (ws_queue_mutex == NULL) return;
     enqueue_outgoing(msg);
 }
@@ -252,46 +250,6 @@ void set_sensor_metadata(int index, const char* unit, const char* description) {
         if (description) g_sensor_descriptions[index] = String(description);
         xSemaphoreGive(sensor_mutex);
     }
-}
-
-void init_nmea0183_sensor_input() {
-    init_sensor_mutex();
-    if (!sensor_mutex || !xSemaphoreTake(sensor_mutex, pdMS_TO_TICKS(50))) {
-        Serial.println("[NMEA0183] Cannot initialize sensor paths");
-        return;
-    }
-    for (int i = 0; i < TOTAL_PARAMS; ++i) {
-        String path = get_signalk_path_by_index(i);
-        if (signalk_paths[i] == path) continue;
-        signalk_paths[i] = path;
-        g_sensor_values[i] = NAN;
-        g_sensor_rx_ms[i] = 0;
-        g_sensor_units[i] = "";
-        g_sensor_descriptions[i] = "";
-    }
-    xSemaphoreGive(sensor_mutex);
-}
-
-void ingest_nmea0183_value(const char* path, float value, const char* unit, const char* description) {
-    if (!isfinite(value)) return;
-    if (sensor_mutex == nullptr || !xSemaphoreTake(sensor_mutex, pdMS_TO_TICKS(50))) {
-        Serial.println("[NMEA0183] Sensor storage busy; value dropped");
-        return;
-    }
-    extended_sensor_values[String(path)] = value;
-    extended_sensor_units[String(path)] = unit;
-    extended_sensor_descriptions[String(path)] = description;
-    sensor_rx_times[String(path)] = millis();
-    for (int i = 0; i < TOTAL_PARAMS; ++i) {
-        // Read current gauge selections too: Apply does not reboot the display.
-        if (get_signalk_path_by_index(i) != path) continue;
-        signalk_paths[i] = path;
-        g_sensor_values[i] = value;
-        g_sensor_rx_ms[i] = millis() | 1;
-        g_sensor_units[i] = unit;
-        g_sensor_descriptions[i] = description;
-    }
-    xSemaphoreGive(sensor_mutex);
 }
 
 // Get sensor value by path (for number and dual displays that may use non-gauge paths)
@@ -479,7 +437,6 @@ static void fetch_metadata_for_path(int index, const String &path) {
 
 // Fetch metadata for all configured paths (gauges, number displays, dual displays)
 void fetch_all_metadata() {
-    if (nmea0183::enabled()) return;
     // Fetch for gauge paths (stored by index)
     for (int i = 0; i < TOTAL_PARAMS; i++) {
         if (signalk_paths[i].length() > 0) {
@@ -765,7 +722,6 @@ static void signalk_task(void *parameter) {
 
 // Enable Signal K with WiFi credentials
 void enable_signalk(const char* ssid, const char* password, const char* server_ip, uint16_t server_port) {
-    if (nmea0183::enabled()) return;
     if (signalk_enabled) {
         Serial.println("Signal K already enabled");
         return;
@@ -829,11 +785,6 @@ bool is_signalk_ws_paused() {
 // calls ws_client.disconnect(), and the ~22KB WS receive buffer is freed
 // before the HTTP handler builds and sends the large config page.
 void pause_signalk_ws() {
-    if (nmea0183::enabled()) {
-        g_signalk_ws_resume_pending = false;
-        g_signalk_ws_paused = true;
-        return;
-    }
     if (!signalk_enabled) return;
     // Cancel any pending or in-flight resume so the signalk_task doesn't
     // unpause itself while we're serving config fragments.
@@ -867,11 +818,6 @@ volatile bool g_signalk_ws_resume_pending = false;
 // Keeps g_signalk_ws_paused=true and sets g_signalk_ws_resume_when_ready so the
 // signalk_task will reconnect once iRAM > 18KB (lwIP TIME_WAIT PCBs have cleared).
 void resume_signalk_ws() {
-    if (nmea0183::enabled()) {
-        g_signalk_ws_resume_pending = false;
-        g_signalk_ws_paused = false;
-        return;
-    }
     if (!signalk_enabled) return;
     g_signalk_ws_resume_pending = false;
     // Keep paused — signalk_task will clear the pause once iRAM recovers
@@ -883,7 +829,6 @@ void resume_signalk_ws() {
 // Call this from HTTP handlers instead of resume_signalk_ws() directly, so that
 // LVGL image SD reads happen while iRAM is still free (WS still paused).
 void schedule_signalk_ws_resume() {
-    if (nmea0183::enabled()) { g_signalk_ws_resume_pending = true; return; }
     if (!signalk_enabled) return;
     g_signalk_ws_resume_pending = true;
     Serial.println("[SK] WS resume deferred until after screen rebuild");
@@ -920,7 +865,6 @@ static std::vector<String> get_active_screen_paths(int screen_1based) {
 
 // Subscribe to only the given screen's paths (+ background graph screens)
 void subscribe_to_active_screen(int screen_1based) {
-    if (nmea0183::enabled()) return;
     std::vector<String> paths = get_active_screen_paths(screen_1based);
 
     // First unsubscribe from everything
@@ -946,7 +890,6 @@ void subscribe_to_active_screen(int screen_1based) {
 // over the active WebSocket connection if connected. If the WS is not
 // connected, the updated paths will be used when connection is (re)established.
 void refresh_signalk_subscriptions() {
-    if (nmea0183::enabled()) { init_nmea0183_sensor_input(); return; }
     // Reload gauge paths from configuration
     for (int i = 0; i < TOTAL_PARAMS; i++) {
         signalk_paths[i] = get_signalk_path_by_index(i);

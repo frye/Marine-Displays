@@ -143,23 +143,6 @@ void* buf1 = NULL;
 void* buf2 = NULL;
 static volatile uint32_t g_flush_max_us = 0;
 static volatile uint32_t g_flush_count = 0;
-static uint32_t g_flush_pixels = 0;
-
-struct RenderStats {
-  uint32_t count = 0;
-  uint32_t total_us = 0;
-  uint32_t max_us = 0;
-};
-static RenderStats g_render_stats[2];
-
-void Lvgl_RecordRender(bool ais, uint32_t duration_us) {
-#ifdef ENABLE_RGB_DIAG
-  RenderStats& stats = g_render_stats[ais ? 0 : 1];
-  ++stats.count;
-  stats.total_us += duration_us;
-  if (duration_us > stats.max_us) stats.max_us = duration_us;
-#endif
-}
 
 // Pixel remapping support for diagnosing wiring/endian/color issues
 // g_remap_table[src_bit] -> target_bit
@@ -235,7 +218,6 @@ void Lvgl_Display_LCD( lv_disp_drv_t *disp_drv, const lv_area_t *area, lv_color_
   uint32_t dur = (uint32_t)esp_timer_get_time() - t0;
   if (dur > g_flush_max_us) g_flush_max_us = dur;
   g_flush_count++;
-  g_flush_pixels += (uint32_t)(area->x2 - area->x1 + 1) * (area->y2 - area->y1 + 1);
   lv_disp_flush_ready( disp_drv );
 }
 /*Read the touchpad*/
@@ -334,10 +316,6 @@ void Lvgl_Init(void)
   lv_disp_draw_buf_init(&draw_buf, buf1, NULL, lv_buf_px);
   Serial.printf("[LVGL] draw buffer %u bytes in %s\n", (unsigned)lv_buf_bytes,
                 !buf1 ? "NOWHERE (allocation failed)" : esp_ptr_external_ram(buf1) ? "PSRAM" : "internal RAM");
-#ifdef ENABLE_RGB_DIAG
-  Serial.printf("[DISPLAY] SDK %s; single scanout framebuffer, partial LVGL buffer; "
-                "render/flush timings are not CPU utilization\n", ESP.getSdkVersion());
-#endif
 
   /*Initialize the display*/
   lv_disp_drv_init( &disp_drv );
@@ -406,47 +384,6 @@ void Lvgl_Init(void)
   }
 void Lvgl_Loop(void)
 {
-  uint32_t start = (uint32_t)esp_timer_get_time();
   lv_timer_handler(); /* let the GUI do its work */
-#ifdef ENABLE_RGB_DIAG
-  static uint32_t lvgl_max_us = 0;
-  static uint32_t last_report_ms = millis();
-  static uint32_t previous_frames = 0;
-  static uint32_t previous_flushes = 0;
-  static uint32_t previous_pixels = 0;
-  uint32_t duration = (uint32_t)esp_timer_get_time() - start;
-  if (duration > lvgl_max_us) lvgl_max_us = duration;
-  uint32_t now = millis();
-  if (uint32_t(now - last_report_ms) >= 5000) {
-    uint32_t frames = get_vsync_count();
-    Serial.printf("[DISPLAY] dt=%lums frames=%lu frame_gap_max=%luus "
-                  "flushes=%lu pixels=%lu bytes=%lu flush_max=%luus lvgl_max=%luus\n",
-                  (unsigned long)(now - last_report_ms),
-                  (unsigned long)(frames - previous_frames),
-                  (unsigned long)get_vsync_max_gap_us(),
-                  (unsigned long)(g_flush_count - previous_flushes),
-                  (unsigned long)(g_flush_pixels - previous_pixels),
-                  (unsigned long)((g_flush_pixels - previous_pixels) * sizeof(lv_color_t)),
-                  (unsigned long)g_flush_max_us, (unsigned long)lvgl_max_us);
-    Serial.printf("[DISPLAY] AIS n/total_us/max_us=%lu/%lu/%lu "
-                  "anchor=%lu/%lu/%lu internal/min/largest=%u/%u/%u psram=%u\n",
-                  (unsigned long)g_render_stats[0].count,
-                  (unsigned long)g_render_stats[0].total_us,
-                  (unsigned long)g_render_stats[0].max_us,
-                  (unsigned long)g_render_stats[1].count,
-                  (unsigned long)g_render_stats[1].total_us,
-                  (unsigned long)g_render_stats[1].max_us,
-                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-                  (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
-                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
-                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
-    previous_frames = frames;
-    previous_flushes = g_flush_count;
-    previous_pixels = g_flush_pixels;
-    last_report_ms = now;
-    lvgl_max_us = 0;
-    g_render_stats[0] = {};
-    g_render_stats[1] = {};
-  }
-#endif
+  // delay( 5 );
 }

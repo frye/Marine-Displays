@@ -20,7 +20,7 @@ struct N2kGwSettings {
 };
 
 void n2k_gw_load(N2kGwSettings& s);
-bool n2k_gw_save(const N2kGwSettings& s);
+void n2k_gw_save(const N2kGwSettings& s);
 const N2kGwSettings& n2k_gw_settings();     // as loaded at boot
 
 bool n2k_gw_enabled();                      // WiFi gateway selected?

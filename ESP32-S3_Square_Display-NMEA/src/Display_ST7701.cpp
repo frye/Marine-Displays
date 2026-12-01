@@ -22,7 +22,6 @@ static void rx_sweep_task(void *arg);
 static volatile uint32_t g_vsync_count = 0;
 static volatile uint32_t g_vsync_max_gap_us = 0;
 static volatile uint32_t g_vsync_prev_us = 0;
-static portMUX_TYPE g_vsync_mux = portMUX_INITIALIZER_UNLOCKED;
 
 // Persistent 3-wire control IO (kept for fallback commands if panel IO deleted)
 static esp_lcd_panel_io_handle_t g_persistent_ctrl_io = NULL;
@@ -59,7 +58,6 @@ void ST7701_Init()
     .pclk_gpio_num = ESP_PANEL_LCD_PIN_NUM_RGB_PCLK,
     .data_gpio_nums = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 },
     .disp_gpio_num = ESP_PANEL_LCD_PIN_NUM_RGB_DISP,
-    .on_frame_trans_done = example_on_vsync_event,
   };
 
   // Arduino demo mapping (diagram labels are misleading - these are actually B0-B4, G0-G5, R0-R4)
@@ -376,7 +374,8 @@ void ST7701_Init()
     }
   }
 
-  // This SDK supplies frame completion through the creation-time callback.
+  // Note: esp_lcd_rgb_panel_event_callbacks_t / esp_lcd_rgb_panel_register_event_callbacks not
+  // available in this IDF version. Vsync tracking via register_event_callbacks omitted.
   esp_lcd_panel_reset(panel_handle);
   esp_lcd_panel_init(panel_handle);
 
@@ -408,40 +407,30 @@ void ST7701_Reset()
   }
 }
 
-bool IRAM_ATTR example_on_vsync_event(esp_lcd_panel_handle_t panel, esp_lcd_rgb_panel_event_data_t *event_data, void *user_data)
+bool example_on_vsync_event(esp_lcd_panel_handle_t panel, const esp_lcd_rgb_panel_event_data_t *event_data, void *user_data)
 {
   uint32_t now = (uint32_t)esp_timer_get_time();
-  portENTER_CRITICAL_ISR(&g_vsync_mux);
   if (g_vsync_prev_us != 0) {
     uint32_t delta = now - g_vsync_prev_us;
     if (delta > g_vsync_max_gap_us) g_vsync_max_gap_us = delta;
   }
   g_vsync_prev_us = now;
   g_vsync_count = g_vsync_count + 1;
-  portEXIT_CRITICAL_ISR(&g_vsync_mux);
   return false;
 }
 
 uint32_t get_vsync_count() {
-  portENTER_CRITICAL(&g_vsync_mux);
-  uint32_t count = g_vsync_count;
-  portEXIT_CRITICAL(&g_vsync_mux);
-  return count;
+  return g_vsync_count;
 }
 
 uint32_t get_vsync_max_gap_us() {
-  portENTER_CRITICAL(&g_vsync_mux);
-  uint32_t gap = g_vsync_max_gap_us;
-  portEXIT_CRITICAL(&g_vsync_mux);
-  return gap;
+  return g_vsync_max_gap_us;
 }
 
 void reset_vsync_stats() {
-  portENTER_CRITICAL(&g_vsync_mux);
   g_vsync_count = 0;
   g_vsync_max_gap_us = 0;
   g_vsync_prev_us = 0;
-  portEXIT_CRITICAL(&g_vsync_mux);
 }
 
 #if !REMOVE_PANEL_TESTS

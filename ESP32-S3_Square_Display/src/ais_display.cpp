@@ -39,7 +39,6 @@ typedef struct {
     char  name[21];
     char  mmsi[12];
     bool  valid;
-    uint32_t stream_seen;
 } AisTarget;
 
 static AisTarget* g_ais_targets = psram_array<AisTarget>(AIS_MAX_TARGETS);  // PSRAM, see psram_alloc.h
@@ -122,50 +121,6 @@ static void canvas_circle(lv_obj_t* canvas, int cx, int cy, int radius, lv_color
         if (px >= 0 && px < 480 && py >= 0 && py < 480)
             lv_canvas_set_px_color(canvas, px, py, col);
     }
-}
-
-static int stream_target(uint32_t mmsi) {
-    char key[12];
-    snprintf(key, sizeof(key), "%lu", static_cast<unsigned long>(mmsi));
-    for (int i = 0; i < g_ais_target_count; ++i)
-        if (strcmp(g_ais_targets[i].mmsi, key) == 0) return i;
-    int index;
-    if (g_ais_target_count < AIS_MAX_TARGETS) index = g_ais_target_count++;
-    else {
-        index = 0;
-        for (int i = 1; i < AIS_MAX_TARGETS; ++i)
-            if (millis() - g_ais_targets[i].stream_seen > millis() - g_ais_targets[index].stream_seen) index = i;
-    }
-    auto& target = g_ais_targets[index];
-    memset(&target, 0, sizeof(target));
-    target.lat = target.lon = target.cog = target.sog = NAN;
-    strcpy(target.mmsi, key);
-    target.valid = true;
-    return index;
-}
-
-void ais_stream_update_position(uint32_t mmsi, double lat, double lon, double cog_deg, double sog_kn) {
-    if (!g_ais_mutex) g_ais_mutex = xSemaphoreCreateMutex();
-    if (!g_ais_mutex || !xSemaphoreTake(g_ais_mutex, pdMS_TO_TICKS(50))) {
-        Serial.println("[NMEA0183] AIS cache busy; position dropped");
-        return;
-    }
-    auto& target = g_ais_targets[stream_target(mmsi)];
-    target.lat = lat; target.lon = lon;
-    target.cog = cog_deg; target.sog = sog_kn;
-    target.stream_seen = millis();
-    xSemaphoreGive(g_ais_mutex);
-}
-
-void ais_stream_update_name(uint32_t mmsi, const char* name) {
-    if (!g_ais_mutex) g_ais_mutex = xSemaphoreCreateMutex();
-    if (!g_ais_mutex || !xSemaphoreTake(g_ais_mutex, pdMS_TO_TICKS(50))) {
-        Serial.println("[NMEA0183] AIS cache busy; name dropped");
-        return;
-    }
-    auto& target = g_ais_targets[stream_target(mmsi)];
-    snprintf(target.name, sizeof(target.name), "%s", name);
-    xSemaphoreGive(g_ais_mutex);
 }
 
 // ─── Public: Create ──────────────────────────────────────────────────────────
@@ -336,8 +291,7 @@ void ais_display_update(int n, float own_lat, float own_lon,
     int visible_count = 0;
     if (g_ais_mutex && xSemaphoreTake(g_ais_mutex, pdMS_TO_TICKS(20))) {
         for (int t = 0; t < g_ais_target_count && t < AIS_MAX_TARGETS; t++) {
-            if (!g_ais_targets[t].valid || !isfinite(g_ais_targets[t].lat) || !isfinite(g_ais_targets[t].lon)) continue;
-            if (g_ais_targets[t].stream_seen && millis() - g_ais_targets[t].stream_seen > 120000) continue;
+            if (!g_ais_targets[t].valid) continue;
             if (isnan(own_lat) || isnan(own_lon)) continue;
 
             float dist_m = haversine_m(own_lat, own_lon,
@@ -353,7 +307,7 @@ void ais_display_update(int n, float own_lat, float own_lon,
             int ty = DISPLAY_CY - (int)(r_px * cosf(rel_rad));
 
             // Target COG relative to screen (head-up)
-            float tgt_cog = (isfinite(g_ais_targets[t].cog) ? g_ais_targets[t].cog : 0.0f) - (isnan(own_cog) ? 0.0f : own_cog);
+            float tgt_cog = g_ais_targets[t].cog - (isnan(own_cog) ? 0.0f : own_cog);
             float ta = tgt_cog * DEG_TO_RAD;
 
             lv_color_t tgt_col = lv_color_make(0, 180, 255);
