@@ -7,8 +7,9 @@ extern "C" {
 #include "lvgl.h"
 #include <stdint.h>
 
-// Maximum number of AIS targets to track and render
-#define AIS_MAX_TARGETS 20
+// Maximum number of AIS targets to track. When full, the target furthest from
+// own ship is dropped (see ais_targets.h).
+#define AIS_MAX_TARGETS 150
 
 // AIS range presets (nautical miles) — stored in ScreenConfig.graph_time_range
 // (repurposed for AIS when display_type == DISPLAY_TYPE_AIS)
