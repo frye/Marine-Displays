@@ -1,0 +1,14 @@
+:root { color-scheme: dark; font-family: system-ui, sans-serif; background: #0d1117; color: #e6edf3; }
+body { max-width: 1150px; margin: auto; padding: 24px; }
+h1 { margin-bottom: 4px; font-size: 24px; } h2 { font-size: 17px; }
+header p, #saved { color: #9198a1; font-size: 13px; }
+main { display: grid; grid-template-columns: minmax(280px, 520px) minmax(250px, 1fr); gap: 32px; }
+canvas { width: 100%; max-width: 480px; aspect-ratio: 1; background: black; border: 1px solid #3d444d; touch-action: none; }
+button, a, input { font: inherit; }
+button, .buttons a, #settings { padding: 7px 10px; background: #212830; border: 1px solid #3d444d; border-radius: 6px; color: #e6edf3; cursor: pointer; }
+a { color: #79c0ff; } .buttons { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+label { display: block; margin: 12px 0; } input[type=file] { display: block; margin-top: 6px; max-width: 100%; }
+aside p, aside label { font-size: 13px; line-height: 1.5; } #warning { color: #f0b72f; white-space: pre-wrap; }
+pre { height: 230px; overflow: auto; white-space: pre-wrap; background: #151b23; padding: 12px; font-size: 11px; }
+details { margin-top: 24px; } .error { color: #ff7b72; }
+@media (max-width: 800px) { main { grid-template-columns: 1fr; } body { padding: 12px; } }

@@ -423,6 +423,17 @@ static void route_value(N2kField field, float value) {
     }
 }
 
+void n2k_ingest_value(N2kField field, float value) {
+    if (!isfinite(value)) return;
+    route_value(field, value);
+    String label = n2k_field_label(field);
+    int bracket = label.lastIndexOf(" [");
+    if (bracket > 0) label = label.substring(0, bracket);
+    for (int i = 0; i < TOTAL_PARAMS; ++i)
+        if (n2k_field_from_stored(get_signalk_path_by_index(i)) == field)
+            set_sensor_metadata(i, n2k_field_unit(field), label.c_str());
+}
+
 // ── PGN Handlers ─────────────────────────────────────────────────────
 
 static void handle_engine_rapid(const tN2kMsg& msg) {          // PGN 127488
@@ -867,10 +878,10 @@ static void handle_ais_class_a_pos(const tN2kMsg& msg) {       // PGN 129038
                           lat, lon, accuracy, raim, seconds,
                           cog, sog, heading, rot, navStatus,
                           aisInfo, sid)) {
-        double cog_deg = !N2kIsNA(cog)  ? RadToDeg(cog)  : 0.0;
-        double sog_kn  = !N2kIsNA(sog)  ? sog * 3600.0 / 1852.0 : 0.0;  // m/s → knots
+        double cog_deg = !N2kIsNA(cog)  ? RadToDeg(cog)  : NAN;
+        double sog_kn  = !N2kIsNA(sog)  ? sog * 3600.0 / 1852.0 : NAN;  // m/s → knots
         if (!N2kIsNA(lat) && !N2kIsNA(lon))
-            ais_n2k_update_position(userID, lat, lon, cog_deg, sog_kn);
+            ais_update_position_report(userID, lat, lon, cog_deg, sog_kn, seconds);
     }
 }
 
@@ -887,10 +898,10 @@ static void handle_ais_class_b_pos(const tN2kMsg& msg) {       // PGN 129039
                           lat, lon, accuracy, raim, seconds,
                           cog, sog, aisInfo, heading,
                           unit, display, dsc, band, msg22, mode, state, sid)) {
-        double cog_deg = !N2kIsNA(cog)  ? RadToDeg(cog)  : 0.0;
-        double sog_kn  = !N2kIsNA(sog)  ? sog * 3600.0 / 1852.0 : 0.0;
+        double cog_deg = !N2kIsNA(cog)  ? RadToDeg(cog)  : NAN;
+        double sog_kn  = !N2kIsNA(sog)  ? sog * 3600.0 / 1852.0 : NAN;
         if (!N2kIsNA(lat) && !N2kIsNA(lon))
-            ais_n2k_update_position(userID, lat, lon, cog_deg, sog_kn);
+            ais_update_position_report(userID, lat, lon, cog_deg, sog_kn, seconds);
     }
 }
 

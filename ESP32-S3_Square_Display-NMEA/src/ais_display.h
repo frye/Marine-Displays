@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ais_range_presets.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -7,20 +9,9 @@ extern "C" {
 #include "lvgl.h"
 #include <stdint.h>
 
-// Maximum number of AIS targets to track and render
-#define AIS_MAX_TARGETS 20
-
-// AIS range presets (nautical miles) — stored in ScreenConfig.graph_time_range
-// (repurposed for AIS when display_type == DISPLAY_TYPE_AIS)
-typedef enum {
-    AIS_RANGE_0_1NM = 0,  // 0.1 NM
-    AIS_RANGE_0_5NM = 1,  // 0.5 NM
-    AIS_RANGE_1NM   = 2,  // 1 NM
-    AIS_RANGE_2NM   = 3,  // 2 NM
-    AIS_RANGE_5NM   = 4,  // 5 NM
-    AIS_RANGE_10NM  = 5,  // 10 NM
-    AIS_RANGE_20NM  = 6   // 20 NM
-} AisRange;
+// Maximum number of AIS targets to track. When full, the target furthest from
+// own ship is dropped (see ais_targets.h).
+#define AIS_MAX_TARGETS 150
 
 // Create the AIS radar display on the given screen (screen_num 0-4).
 void ais_display_create(int screen_num);
@@ -46,6 +37,10 @@ void ais_fetch_targets(const char* server_ip, uint16_t server_port);
 // mmsi: MMSI number, lat/lon in degrees, cog in degrees true, sog in knots.
 void ais_n2k_update_position(uint32_t mmsi, double lat, double lon,
                              double cog_deg, double sog_kn);
+// AIS UTC second helps reject identifiable duplicate position deliveries.
+void ais_update_position_report(uint32_t mmsi, double lat, double lon,
+                               double cog_deg, double sog_kn, uint8_t second);
+void ais_reset_stream_motion();
 
 // Update the name of an existing AIS target (from PGN 129794 / 129809).
 void ais_n2k_update_name(uint32_t mmsi, const char* name);

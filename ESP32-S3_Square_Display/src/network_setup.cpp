@@ -13,6 +13,7 @@
 #include <set>
 #include "network_setup.h"
 #include "signalk_config.h"
+#include <nmea0183_network.h>
 #include "gauge_config.h"
 #include "screen_config_c_api.h"
 #include "ui_Settings.h"
@@ -816,6 +817,7 @@ void handle_gauges_page() {
     html += STYLE;
     html += "<title>Gauge Calibration</title></head><body><div class='container'>";
     html += "<h2>Gauge Calibration</h2>";
+    if (nmea0183::enabled()) html += "<p>NMEA0183 input: path fields use the documented NMEA0183-to-Signal K path names, without a Signal K server. Unknown or absent readings show no data.</p>";
     html += "<p style='background:#fff7e0;border:1px solid #e6c36a;border-radius:6px;padding:8px 10px;margin:8px 0'>"
             "Live data on the display is paused while this page is open, to leave the display enough memory. "
             "It resumes about 10 seconds after you close the page or switch to another tab.</p>";
@@ -1517,7 +1519,7 @@ void handle_gauges_screen() {
     // ── Anchor Alarm config ───────────────────────────────────────────────
     html += "<div id='anchorconfig_" + String(s) + "' style='display:" + String(screen_configs[s].display_type == 9 ? "block" : "none") + ";'>";
     html += "<h4>Anchor Alarm Settings</h4>";
-    html += "<p style='color:#aaa;'>Use <b>Drop Here</b> to drop the anchor at the current GPS position. Use [&minus;]/[+] to adjust the alarm radius (10&ndash;95&nbsp;m). Use the <b>&uarr;&darr;&larr;&rarr;</b> d-pad buttons to nudge the anchor position. Arm/disarm the buzzer with the ALARM button.</p>";
+    html += "<p style='color:#aaa;'>Use <b>Drop Here</b> to drop the anchor at the current GPS position. Once dropped, the button changes to <b>Weigh anchor</b>: tap it to remove the anchor and disable its alarm, keeping the configured radius. Use [&minus;]/[+] to adjust the alarm radius (10&ndash;95&nbsp;m). Use the <b>&uarr;&darr;&larr;&rarr;</b> d-pad buttons to nudge the anchor position. Arm/disarm the buzzer with the ALARM button.</p>";
     html += "<p style='color:#aaa;'><b>Signal K paths used:</b><br>"
             "&bull; <code>navigation.position</code> &mdash; GPS lat/lon<br>"
             "&bull; <code>navigation.courseOverGroundTrue</code> &mdash; COG (radians)<br>"
@@ -2230,8 +2232,9 @@ void handle_network_page() {
     html += "<div id='scanResults' style='margin:0 0 10px 148px;display:none'></div>";
     html += "<div class='form-row'><label>Password:</label><input name='password' type='password' value='" + saved_password + "'></div>";
 
-    html += "<div class='form-row'><label>SignalK Server:</label><input name='signalk_ip' type='text' value='" + saved_signalk_ip + "'></div>";
-    html += "<div class='form-row'><label>SignalK Port:</label><input name='signalk_port' type='number' value='" + String(saved_signalk_port) + "'></div>";
+    html += nmea0183::network_form(false);
+    html += "<div id='skconfig'><div class='form-row'><label>SignalK Server:</label><input name='signalk_ip' type='text' value='" + saved_signalk_ip + "'></div>";
+    html += "<div class='form-row'><label>SignalK Port:</label><input name='signalk_port' type='number' value='" + String(saved_signalk_port) + "'></div></div>";
 
     html += "<div class='form-row'><label>ESP32 Hostname:</label><input name='hostname' type='text' value='" + saved_hostname + "'></div>";
 
@@ -2279,10 +2282,20 @@ void handle_network_page() {
 
 void handle_save_wifi() {
     if (config_server.method() == HTTP_POST) {
+        nmea0183::Settings input;
+        String problem;
+        if (!nmea0183::read_settings(config_server, input, problem, false)) {
+            config_server.send(400, "text/plain", problem);
+            return;
+        }
+        if (config_server.hasArg("src") && !nmea0183::save_settings(input)) {
+            config_server.send(500, "text/plain", "Could not save NMEA0183 settings. Not rebooting.");
+            return;
+        }
         saved_ssid = config_server.arg("ssid");
         saved_password = config_server.arg("password");
-        saved_signalk_ip = config_server.arg("signalk_ip");
-        saved_signalk_port = config_server.arg("signalk_port").toInt();
+        if (config_server.hasArg("signalk_ip")) saved_signalk_ip = config_server.arg("signalk_ip");
+        if (config_server.hasArg("signalk_port")) saved_signalk_port = config_server.arg("signalk_port").toInt();
         saved_hostname = config_server.arg("hostname");
         if (config_server.hasArg("wifi_wait")) {
             long w = config_server.arg("wifi_wait").toInt();
@@ -2719,6 +2732,9 @@ void setup_network() {
     config_server.on("/assets/upload", HTTP_POST, handle_assets_upload_post, handle_assets_upload);
     config_server.on("/assets/delete", HTTP_POST, handle_assets_delete);
     config_server.on("/network", handle_network_page);
+    config_server.on("/nmea0183-status", HTTP_GET, []() {
+        config_server.send(200, "application/json", nmea0183::status_json());
+    });
     config_server.on("/save-wifi", HTTP_POST, handle_save_wifi);
     config_server.on("/scan-wifi", HTTP_GET, handle_scan_wifi);
     config_server.on("/device", handle_device_page);
