@@ -3,6 +3,7 @@
 #include "ais_targets.h"
 #include "display_refresh.h"
 #include "canvas_render.h"
+#include "dirty_rects.h"
 #include "LVGL_Driver.h"
 #include "signalk_config.h"
 #include "ui.h"
@@ -63,6 +64,33 @@ static display_refresh::AisPlot a_prev_plot[NUM_SCREENS] = {};
 static uint32_t      a_prev_revision[NUM_SCREENS]  = {};
 static int           a_prev_lost_count[NUM_SCREENS] = {};
 static bool          a_force_redraw[NUM_SCREENS]   = {};
+
+// ─── Partial repaint state ────────────────────────────────────────────────────
+// Rings, crosshair and own ship never move in head-up mode, so they live in a
+// cached layer. Each update restores only the areas whose targets or "N"
+// moved, keeping PSRAM traffic low enough not to starve the RGB panel DMA.
+struct AisItem {
+    dirty_rects::Rect rect;
+    int16_t pts[6];                    // "N": x, y, width; target: bow, port, starboard
+    int16_t label_x, label_y, label_w; // label_w == 0 means no name label
+    bool north, lost;
+    char name[21];
+
+    bool operator==(const AisItem& o) const {
+        if (north != o.north || lost != o.lost || label_w != o.label_w) return false;
+        if (memcmp(pts, o.pts, sizeof(pts)) != 0) return false;
+        if (label_w && (label_x != o.label_x || label_y != o.label_y
+                        || strcmp(name, o.name) != 0)) return false;
+        return true;
+    }
+};
+static const size_t AIS_MAX_ITEMS = AIS_MAX_TARGETS + 1;
+static lv_color_t* a_static[NUM_SCREENS]      = {};
+static const AisRangePreset* a_static_range[NUM_SCREENS] = {};
+static uint16_t    a_static_bg[NUM_SCREENS]   = {};
+static AisItem*    a_items[NUM_SCREENS]       = {};
+static size_t      a_item_count[NUM_SCREENS]  = {};
+static AisItem*    g_ais_items_next = psram_array<AisItem>(AIS_MAX_ITEMS);
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 static lv_obj_t* screen_obj(int n) {
@@ -128,13 +156,72 @@ static void canvas_circle(lv_obj_t* canvas, int cx, int cy, int radius, lv_color
     }
 }
 
+// lv_canvas_draw_text invalidates the whole canvas; suppress that so callers
+// can invalidate only the areas they repainted.
+static void canvas_text(lv_obj_t* canvas, int x, int y, int max_w,
+                        lv_color_t col, const char* txt) {
+    lv_draw_label_dsc_t dsc;
+    lv_draw_label_dsc_init(&dsc);
+    dsc.color = col;
+    dsc.font = &inter_16;
+    lv_disp_t* disp = lv_obj_get_disp(canvas);
+    bool was_enabled = lv_disp_is_invalidation_enabled(disp);
+    lv_disp_enable_invalidation(disp, false);
+    lv_canvas_draw_text(canvas, x, y, max_w, &dsc, txt);
+    lv_disp_enable_invalidation(disp, was_enabled);
+}
+
+// Background, range rings, crosshair and own ship: everything that stays put.
+static void ais_draw_static(lv_obj_t* canvas, const AisRangePreset* range, lv_color_t bg_col) {
+    lv_color_t* buf = (lv_color_t*)lv_canvas_get_img(canvas)->data;
+    std::fill_n(buf, 480 * 480, bg_col);
+
+    // Range rings (per-range count for clean round intervals)
+    int n_rings = range->ring_count;
+    lv_color_t ring_col = lv_color_make(40, 80, 40);
+    for (int r = 1; r <= n_rings; r++)
+        canvas_circle(canvas, DISPLAY_CX, DISPLAY_CY, (PLOT_RADIUS * r) / n_rings, ring_col);
+
+    // Cross hairs (N-S and E-W lines through centre)
+    lv_color_t xhair_col = lv_color_make(30, 60, 30);
+    for (int i = DISPLAY_CY - PLOT_RADIUS; i <= DISPLAY_CY + PLOT_RADIUS; i++)
+        canvas_plot_pixel(canvas, DISPLAY_CX, i, xhair_col);
+    for (int i = DISPLAY_CX - PLOT_RADIUS; i <= DISPLAY_CX + PLOT_RADIUS; i++)
+        canvas_plot_pixel(canvas, i, DISPLAY_CY, xhair_col);
+
+    // Own ship (centre, pointing up in head-up mode)
+    lv_color_t own_col = lv_color_make(255, 255, 255);
+    for (int dy = -OWN_SHIP_SIZE; dy <= OWN_SHIP_SIZE; dy++) {
+        int half_w = (OWN_SHIP_SIZE - abs(dy)) * 6 / 10;
+        for (int dx = -half_w; dx <= half_w; dx++) {
+            if (abs(dx) == half_w || dy == -OWN_SHIP_SIZE || dy == OWN_SHIP_SIZE)
+                canvas_plot_pixel(canvas, DISPLAY_CX + dx, DISPLAY_CY + dy, own_col);
+        }
+    }
+}
+
+static void ais_draw_item(lv_obj_t* canvas, const AisItem& it) {
+    if (it.north) {
+        canvas_text(canvas, it.pts[0], it.pts[1], it.pts[2], lv_color_make(255, 50, 50), "N");
+        return;
+    }
+    // Lost targets (no position for 6 min) are drawn orange until removed.
+    lv_color_t col = it.lost ? lv_color_make(255, 140, 0) : lv_color_make(0, 180, 255);
+    canvas_line(canvas, it.pts[0], it.pts[1], it.pts[2], it.pts[3], col);
+    canvas_line(canvas, it.pts[2], it.pts[3], it.pts[4], it.pts[5], col);
+    canvas_line(canvas, it.pts[4], it.pts[5], it.pts[0], it.pts[1], col);
+    if (it.label_w)
+        canvas_text(canvas, it.label_x, it.label_y, it.label_w,
+                    it.lost ? lv_color_make(220, 120, 0) : lv_color_make(0, 150, 220), it.name);
+}
+
 // ─── Public: Create ──────────────────────────────────────────────────────────
 void ais_display_create(int n) {
     if (n < 0 || n >= NUM_SCREENS) return;
     ais_display_destroy(n);
 
     if (!g_ais_mutex) g_ais_mutex = xSemaphoreCreateMutex();
-    if (!g_ais_mutex || !g_ais_store.capacity() || !g_ais_draw) {
+    if (!g_ais_mutex || !g_ais_store.capacity() || !g_ais_draw || !g_ais_items_next) {
         Serial.println("[AIS] target store, snapshot or mutex allocation failed");
         return;
     }
@@ -191,6 +278,11 @@ void ais_display_create(int n) {
     } else {
         Serial.println("[AIS] PSRAM alloc failed for canvas buffer");
     }
+    a_static[n] = (lv_color_t*)heap_caps_malloc(buf_size, MALLOC_CAP_SPIRAM);
+    a_items[n] = (AisItem*)heap_caps_malloc(sizeof(AisItem) * AIS_MAX_ITEMS, MALLOC_CAP_SPIRAM);
+    a_item_count[n] = 0;
+    if (!a_static[n] || !a_items[n])
+        Serial.println("[AIS] PSRAM alloc failed for partial repaint; using full redraws");
 
     // Info labels — using inter_16 (project's custom font)
     auto make_label = [&](lv_obj_t*& lbl, const char* txt, lv_color_t col,
@@ -274,6 +366,7 @@ void ais_display_update(int n, float own_lat, float own_lon,
     }
     xSemaphoreGive(g_ais_mutex);
 
+    bool force = a_force_redraw[n];
     a_last_redraw[n]    = now;
     a_prev_plot[n]      = plot;
     a_prev_revision[n]  = revision;
@@ -287,56 +380,28 @@ void ais_display_update(int n, float own_lat, float own_lon,
 
     lv_color_t bg_col = parse_color(screen_configs[n].number_bg_color[0]
                                      ? screen_configs[n].number_bg_color : "#001020");
-    std::fill_n(a_cbuf[n], 480 * 480, bg_col);
 
-    // ── Range rings (per-range count for clean round intervals) ──────────────
-    int n_rings = range->ring_count;
-    lv_color_t ring_col = lv_color_make(40, 80, 40);
-    for (int r = 1; r <= n_rings; r++) {
-        int ring_r = (PLOT_RADIUS * r) / n_rings;
-        canvas_circle(a_canvas[n], DISPLAY_CX, DISPLAY_CY, ring_r, ring_col);
-    }
+    // ── Dynamic items: "N" first, then targets, in drawing order ────────────
+    AisItem* items = g_ais_items_next;
+    size_t item_count = 0;
+    const lv_coord_t line_h = lv_font_get_line_height(&inter_16);
 
-    // ── Cross hairs (N-S and E-W lines through centre) ───────────────────────
-    lv_color_t xhair_col = lv_color_make(30, 60, 30);
-    for (int i = DISPLAY_CY - PLOT_RADIUS; i <= DISPLAY_CY + PLOT_RADIUS; i++) {
-        if (i >= 0 && i < 480)
-            canvas_plot_pixel(a_canvas[n], DISPLAY_CX, i, xhair_col);
-    }
-    for (int i = DISPLAY_CX - PLOT_RADIUS; i <= DISPLAY_CX + PLOT_RADIUS; i++) {
-        if (i >= 0 && i < 480)
-            canvas_plot_pixel(a_canvas[n], i, DISPLAY_CY, xhair_col);
-    }
-
-    // ── North indicator ("N" drawn on canvas, rotated by heading for head-up) ──
+    // North indicator, rotated by heading for head-up.
     float north_angle = isnan(ref_hdg) ? 0.0f : -ref_hdg;
     float na_rad = north_angle * DEG_TO_RAD;
     int nx = DISPLAY_CX + (int)((PLOT_RADIUS + 12) * sinf(na_rad));
     int ny = DISPLAY_CY - (int)((PLOT_RADIUS + 12) * cosf(na_rad));
     {
-        lv_draw_label_dsc_t n_dsc;
-        lv_draw_label_dsc_init(&n_dsc);
-        n_dsc.color = lv_color_make(255, 50, 50);
-        n_dsc.font = &inter_16;
         lv_point_t n_sz;
-        lv_txt_get_size(&n_sz, "N", n_dsc.font, 0, 0, 30, LV_TEXT_FLAG_NONE);
-        lv_canvas_draw_text(a_canvas[n], nx - n_sz.x / 2, ny - n_sz.y / 2,
-                            n_sz.x + 2, &n_dsc, "N");
-    }
-
-    // ── Own ship (centre, pointing up in head-up mode) ───────────────────────
-    lv_color_t own_col = lv_color_make(255, 255, 255);
-    for (int dy = -OWN_SHIP_SIZE; dy <= OWN_SHIP_SIZE; dy++) {
-        int half_w = (OWN_SHIP_SIZE - abs(dy)) * 6 / 10;
-        int py = DISPLAY_CY + dy;
-        if (py < 0 || py >= 480) continue;
-        for (int dx = -half_w; dx <= half_w; dx++) {
-            int px = DISPLAY_CX + dx;
-            if (px >= 0 && px < 480) {
-                if (abs(dx) == half_w || dy == -OWN_SHIP_SIZE || dy == OWN_SHIP_SIZE)
-                    canvas_plot_pixel(a_canvas[n], px, py, own_col);
-            }
-        }
+        lv_txt_get_size(&n_sz, "N", &inter_16, 0, 0, 30, LV_TEXT_FLAG_NONE);
+        AisItem& it = items[item_count++];
+        memset(&it, 0, sizeof(it));
+        it.north = true;
+        it.pts[0] = nx - n_sz.x / 2;
+        it.pts[1] = ny - n_sz.y / 2;
+        it.pts[2] = n_sz.x + 2;
+        it.rect = {it.pts[0] - 2, it.pts[1] - 2,
+                   it.pts[0] + it.pts[2] + 1, it.pts[1] + line_h + 1};
     }
 
     // ── AIS targets ──────────────────────────────────────────────────────────
@@ -357,35 +422,83 @@ void ais_display_update(int n, float own_lat, float own_lon,
         // Target COG relative to screen (head-up)
         float ta = ((isfinite(tgt.cog) ? tgt.cog : 0.0f) - ref_rot) * DEG_TO_RAD;
 
-        // Lost targets (no position for 6 min) are drawn orange until removed.
-        lv_color_t tgt_col = tgt.lost ? lv_color_make(255, 140, 0) : lv_color_make(0, 180, 255);
-        // Bow
-        int bx = tx + (int)(TARGET_SIZE * sinf(ta));
-        int by = ty - (int)(TARGET_SIZE * cosf(ta));
-        // Port
-        int plx = tx + (int)(TARGET_SIZE * 0.5f * sinf(ta + 2.4f));
-        int ply = ty - (int)(TARGET_SIZE * 0.5f * cosf(ta + 2.4f));
-        // Starboard
-        int srx = tx + (int)(TARGET_SIZE * 0.5f * sinf(ta - 2.4f));
-        int sry = ty - (int)(TARGET_SIZE * 0.5f * cosf(ta - 2.4f));
-
-        canvas_line(a_canvas[n], bx, by, plx, ply, tgt_col);
-        canvas_line(a_canvas[n], plx, ply, srx, sry, tgt_col);
-        canvas_line(a_canvas[n], srx, sry, bx, by, tgt_col);
+        AisItem& it = items[item_count++];
+        memset(&it, 0, sizeof(it));
+        it.lost = tgt.lost;
+        // Bow, port, starboard
+        it.pts[0] = tx + (int)(TARGET_SIZE * sinf(ta));
+        it.pts[1] = ty - (int)(TARGET_SIZE * cosf(ta));
+        it.pts[2] = tx + (int)(TARGET_SIZE * 0.5f * sinf(ta + 2.4f));
+        it.pts[3] = ty - (int)(TARGET_SIZE * 0.5f * cosf(ta + 2.4f));
+        it.pts[4] = tx + (int)(TARGET_SIZE * 0.5f * sinf(ta - 2.4f));
+        it.pts[5] = ty - (int)(TARGET_SIZE * 0.5f * cosf(ta - 2.4f));
+        it.rect = {std::min({it.pts[0], it.pts[2], it.pts[4]}) - 1,
+                   std::min({it.pts[1], it.pts[3], it.pts[5]}) - 1,
+                   std::max({it.pts[0], it.pts[2], it.pts[4]}) + 1,
+                   std::max({it.pts[1], it.pts[3], it.pts[5]}) + 1};
 
         // Name label for close targets; unnamed targets get no label.
         if (tgt.name[0] && dist_m < range_m * 0.5f) {
-            lv_draw_label_dsc_t lbl_dsc;
-            lv_draw_label_dsc_init(&lbl_dsc);
-            lbl_dsc.color = tgt.lost ? lv_color_make(220, 120, 0) : lv_color_make(0, 150, 220);
-            lbl_dsc.font = &inter_16;
             lv_point_t lbl_size;
-            lv_txt_get_size(&lbl_size, tgt.name, lbl_dsc.font, 0, 0, 200, LV_TEXT_FLAG_NONE);
-            lv_canvas_draw_text(a_canvas[n],
-                tx - lbl_size.x / 2, ty + TARGET_SIZE + 2,
-                lbl_size.x + 4, &lbl_dsc, tgt.name);
+            lv_txt_get_size(&lbl_size, tgt.name, &inter_16, 0, 0, 200, LV_TEXT_FLAG_NONE);
+            it.label_x = tx - lbl_size.x / 2;
+            it.label_y = ty + TARGET_SIZE + 2;
+            it.label_w = lbl_size.x + 4;
+            memcpy(it.name, tgt.name, sizeof(it.name));
+            it.rect = dirty_rects::join(it.rect, {it.label_x - 2, it.label_y - 2,
+                it.label_x + it.label_w + 1, it.label_y + std::max(line_h, lbl_size.y) + 1});
         }
         if (!tgt.lost) visible_count++;
+    }
+
+    // ── Repaint: rebuild the static layer when it changes, otherwise restore
+    // and redraw only the areas whose items changed. ────────────────────────
+    uint16_t bg_full = bg_col.full;
+    bool static_changed = a_static_range[n] != range
+                       || a_static_bg[n] != bg_full;
+    bool partial_ok = a_static[n] && a_items[n] && !force && !static_changed;
+    dirty_rects::Set<16> dirty(480, 480);
+    if (partial_ok) {
+        dirty_rects::collect(dirty, a_items[n], a_item_count[n], items, item_count);
+        partial_ok = !dirty.overflow() && dirty.area() <= 480 * 480 * 2 / 5;
+    }
+
+    if (!partial_ok) {
+        if (a_static[n] && !static_changed) {
+            memcpy(a_cbuf[n], a_static[n], 480 * 480 * sizeof(lv_color_t));
+        } else {
+            ais_draw_static(a_canvas[n], range, bg_col);
+            if (a_static[n]) {
+                memcpy(a_static[n], a_cbuf[n], 480 * 480 * sizeof(lv_color_t));
+                a_static_range[n] = range;
+                a_static_bg[n] = bg_full;
+            }
+        }
+        for (size_t i = 0; i < item_count; ++i) ais_draw_item(a_canvas[n], items[i]);
+        lv_obj_invalidate(a_canvas[n]);
+    } else if (dirty.size()) {
+        for (size_t r = 0; r < dirty.size(); ++r) {
+            const dirty_rects::Rect& d = dirty[r];
+            size_t w = d.x2 - d.x1 + 1;
+            for (int y = d.y1; y <= d.y2; ++y)
+                memcpy(a_cbuf[n] + y * 480 + d.x1, a_static[n] + y * 480 + d.x1,
+                       w * sizeof(lv_color_t));
+        }
+        // Items touching a dirty area lie wholly inside it (see dirty_rects::collect).
+        for (size_t i = 0; i < item_count; ++i)
+            if (dirty.intersects(items[i].rect)) ais_draw_item(a_canvas[n], items[i]);
+        lv_area_t origin;
+        lv_obj_get_coords(a_canvas[n], &origin);
+        for (size_t r = 0; r < dirty.size(); ++r) {
+            const dirty_rects::Rect& d = dirty[r];
+            lv_area_t area = {(lv_coord_t)(origin.x1 + d.x1), (lv_coord_t)(origin.y1 + d.y1),
+                              (lv_coord_t)(origin.x1 + d.x2), (lv_coord_t)(origin.y1 + d.y2)};
+            lv_obj_invalidate_area(a_canvas[n], &area);
+        }
+    }
+    if (a_items[n]) {
+        memcpy(a_items[n], items, item_count * sizeof(AisItem));
+        a_item_count[n] = item_count;
     }
 
     // ── Update info labels ───────────────────────────────────────────────────
@@ -398,7 +511,6 @@ void ais_display_update(int n, float own_lat, float own_lon,
         canvas_label_if_changed(a_tgt_lbl[n], buf);
     }
 
-    lv_obj_invalidate(a_canvas[n]);
     Lvgl_RecordRender(true, (uint32_t)esp_timer_get_time() - render_start);
 }
 
@@ -417,6 +529,12 @@ void ais_display_destroy(int n) {
         heap_caps_free(a_cbuf[n]);
         a_cbuf[n] = NULL;
     }
+    heap_caps_free(a_static[n]);
+    a_static[n] = NULL;
+    a_static_range[n] = NULL;
+    heap_caps_free(a_items[n]);
+    a_items[n] = NULL;
+    a_item_count[n] = 0;
 }
 
 // ─── Public: Fetch AIS targets from Signal K REST API ────────────────────────

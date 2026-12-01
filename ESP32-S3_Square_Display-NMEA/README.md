@@ -76,6 +76,14 @@ Unchanged maps and labels are left alone; SOG-only changes update the AIS label,
 not the radar canvas. Anchor alarm checks and track sampling still run before
 the repaint gate. Target reports retain their slower, one-second redraw limit.
 
+The AIS radar keeps its rings, crosshair and own-ship icon in a cached layer.
+When targets or the "N" marker move, only the areas they left and entered are
+restored from that layer and redrawn, so a typical update touches a few
+thousand pixels instead of the whole 480x480 screen. Range or background
+colour changes, and very large changes, still repaint the full radar. This
+keeps PSRAM traffic down while the panel is reading the framebuffer, which is
+the likely cause of the brief sideways shift seen during full repaints.
+
 The existing `ENABLE_RGB_DIAG` build flag enables serial `[DISPLAY]` reports
 every five seconds. They show AIS/anchor map render counts and elapsed render
 microseconds, flushed pixels/bytes, maximum flush/LVGL-handler duration, frame
@@ -94,8 +102,10 @@ The simulator can check UI behavior, but only the physical display can confirm
 that the horizontal nudge/flicker is gone.
 
 The repaint-policy host check is `tools\test_display_refresh.cpp`, with the same
-include path as the AIS range check. SDK upgrades and panel timing changes are
-not part of this rendering change.
+include path as the AIS range check. It also covers the dirty-area merging in
+`src\dirty_rects.h`. Without a local compiler, `pip install ziglang` and
+`python -m ziglang c++ -std=c++17 -IESP32-S3_Square_Display-NMEA\src tools\test_display_refresh.cpp`
+works. SDK upgrades and panel timing changes are not part of this rendering change.
 
 See the main project root for full source code and assets.
 
