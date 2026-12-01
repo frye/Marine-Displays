@@ -23,6 +23,10 @@
 #include <math.h>
 #include <Preferences.h>
 #include <Arduino.h>
+#include <algorithm>
+#include "display_refresh.h"
+#include "canvas_render.h"
+#include "LVGL_Driver.h"
 
 // ── UI screen object helpers ─────────────────────────────────────────────────
 #include "ui.h"
@@ -90,6 +94,9 @@ static lv_obj_t* a_radius_lbl[NUM_SCREENS];
 
 static bool a_created[NUM_SCREENS] = {};
 static bool a_depth_lbl_used[NUM_SCREENS] = {};
+static display_refresh::Gate a_visual_gate[NUM_SCREENS];
+static display_refresh::AnchorPlot a_prev_plot[NUM_SCREENS] = {};
+static bool a_map_drawn[NUM_SCREENS] = {};
 
 // ── Per-screen anchor state ───────────────────────────────────────────────────
 struct AnchorState {
@@ -160,7 +167,7 @@ static lv_obj_t* get_bg_img_obj(int s) {
 // ── Canvas helpers ───────────────────────────────────────────────────────────
 static void canvas_px(lv_obj_t* cv, int x, int y, lv_color_t c) {
     if (x >= 0 && x < SCR_W && y >= 0 && y < MAP_H)
-        lv_canvas_set_px_color(cv, x, y, c);
+        canvas_plot_pixel(cv, x, y, c);
 }
 
 static void canvas_circle(lv_obj_t* cv, int cx, int cy, int r, lv_color_t c, int thickness) {
@@ -288,6 +295,8 @@ static void update_drop_lbl(int n) {
 void anchor_display_create(int n) {
     if (n < 0 || n >= NUM_SCREENS) return;
     if (a_created[n]) anchor_display_destroy(n);
+    a_visual_gate[n] = {};
+    a_map_drawn[n] = false;
 
     // Init state
     if (!g_state[n].track_lat) {
@@ -644,71 +653,85 @@ void anchor_display_update(int n, float own_lat, float own_lon,
         }
     }
 
-    // ── Redraw canvas ────────────────────────────────────────────────────────
-    lv_canvas_fill_bg(a_canvas[n], lv_color_make(8, 12, 20), LV_OPA_COVER);
+    // Alarm evaluation and track sampling above must never wait for repainting.
+    if (!a_visual_gate[n].due(now)) return;
+    a_visual_gate[n].commit(now);
+    display_refresh::AnchorPlot plot = {
+        own_lat, own_lon, has_gps && has_anchor ? cog_deg : NAN,
+        g_state[n].anchor_lat, g_state[n].anchor_lon, g_state[n].radius_m,
+        g_state[n].alarm_armed, g_state[n].last_track_ms, g_state[n].track_count
+    };
+    if (!a_map_drawn[n] || plot.differs(a_prev_plot[n])) {
+        uint32_t render_start = (uint32_t)esp_timer_get_time();
+        // ── Redraw canvas ────────────────────────────────────────────────────────
+        std::fill_n(a_cbuf[n], SCR_W * MAP_H, lv_color_make(8, 12, 20));
 
-    // Scale: ALARM_RING_R pixels = radius_m metres
-    float px_per_m = (float)ALARM_RING_R / g_state[n].radius_m;
+        // Scale: ALARM_RING_R pixels = radius_m metres
+        float px_per_m = (float)ALARM_RING_R / g_state[n].radius_m;
 
-    // Reference point for drawing (anchor if set, else boat)
-    float ref_lat = has_anchor ? g_state[n].anchor_lat : (has_gps ? own_lat : 0.0f);
-    float ref_lon = has_anchor ? g_state[n].anchor_lon : (has_gps ? own_lon : 0.0f);
+        // Reference point for drawing (anchor if set, else boat)
+        float ref_lat = has_anchor ? g_state[n].anchor_lat : (has_gps ? own_lat : 0.0f);
+        float ref_lon = has_anchor ? g_state[n].anchor_lon : (has_gps ? own_lon : 0.0f);
 
-    // ── Draw track dots ───────────────────────────────────────────────────────
-    if (g_state[n].track_lat && g_state[n].track_count > 0) {
-        uint16_t cnt = g_state[n].track_count;
-        uint16_t head = g_state[n].track_head;
-        for (uint16_t i = 0; i < cnt; i++) {
-            // Oldest first (i=0 oldest when cnt==TRACK_MAX)
-            uint16_t idx = (head + TRACK_MAX - cnt + i) % TRACK_MAX;
-            float tlat = g_state[n].track_lat[idx];
-            float tlon = g_state[n].track_lon[idx];
-            // Offset from reference in metres
-            float north = (tlat - ref_lat) * 111111.0f;
-            float east  = (tlon - ref_lon) * 111111.0f * cosf(ref_lat * (float)DEG_TO_RAD);
-            int tx = CX  + (int)(east  * px_per_m);
-            int ty = MAP_CY - (int)(north * px_per_m);   // north = up = negative screen y
-            // Fade colour: newer = brighter
-            float frac = (float)i / (float)(cnt > 1 ? cnt - 1 : 1);
-            uint8_t r = (uint8_t)(30  + frac * 70);
-            uint8_t g2= (uint8_t)(80  + frac * 120);
-            uint8_t b = (uint8_t)(50  + frac * 30);
-            canvas_dot(a_canvas[n], tx, ty, 1, lv_color_make(r, g2, b));
+        // ── Draw track dots ───────────────────────────────────────────────────────
+        if (g_state[n].track_lat && g_state[n].track_count > 0) {
+            uint16_t cnt = g_state[n].track_count;
+            uint16_t head = g_state[n].track_head;
+            for (uint16_t i = 0; i < cnt; i++) {
+                // Oldest first (i=0 oldest when cnt==TRACK_MAX)
+                uint16_t idx = (head + TRACK_MAX - cnt + i) % TRACK_MAX;
+                float tlat = g_state[n].track_lat[idx];
+                float tlon = g_state[n].track_lon[idx];
+                // Offset from reference in metres
+                float north = (tlat - ref_lat) * 111111.0f;
+                float east  = (tlon - ref_lon) * 111111.0f * cosf(ref_lat * (float)DEG_TO_RAD);
+                int tx = CX  + (int)(east  * px_per_m);
+                int ty = MAP_CY - (int)(north * px_per_m);   // north = up = negative screen y
+                // Fade colour: newer = brighter
+                float frac = (float)i / (float)(cnt > 1 ? cnt - 1 : 1);
+                uint8_t r = (uint8_t)(30  + frac * 70);
+                uint8_t g2= (uint8_t)(80  + frac * 120);
+                uint8_t b = (uint8_t)(50  + frac * 30);
+                canvas_dot(a_canvas[n], tx, ty, 1, lv_color_make(r, g2, b));
+            }
         }
-    }
 
-    // ── Draw alarm ring ───────────────────────────────────────────────────────
-    lv_color_t ring_col = g_state[n].alarm_armed ? ALARM_COL_ARMED : ALARM_COL_DISARMED;
-    canvas_circle(a_canvas[n], CX, MAP_CY, ALARM_RING_R, ring_col, 2);
+        // ── Draw alarm ring ───────────────────────────────────────────────────────
+        lv_color_t ring_col = g_state[n].alarm_armed ? ALARM_COL_ARMED : ALARM_COL_DISARMED;
+        canvas_circle(a_canvas[n], CX, MAP_CY, ALARM_RING_R, ring_col, 2);
 
-    // ── Draw anchor icon at centre ────────────────────────────────────────────
-    if (has_anchor) {
-        canvas_anchor(a_canvas[n], CX, MAP_CY, ANCHOR_COL);
-    } else {
-        // Show a crosshair until anchor is set
-        for (int i = -12; i <= 12; i++) {
-            canvas_px(a_canvas[n], CX + i, MAP_CY, lv_color_make(100, 100, 100));
-            canvas_px(a_canvas[n], CX, MAP_CY + i, lv_color_make(100, 100, 100));
+        // ── Draw anchor icon at centre ────────────────────────────────────────────
+        if (has_anchor) {
+            canvas_anchor(a_canvas[n], CX, MAP_CY, ANCHOR_COL);
+        } else {
+            // Show a crosshair until anchor is set
+            for (int i = -12; i <= 12; i++) {
+                canvas_px(a_canvas[n], CX + i, MAP_CY, lv_color_make(100, 100, 100));
+                canvas_px(a_canvas[n], CX, MAP_CY + i, lv_color_make(100, 100, 100));
+            }
         }
-    }
 
-    // ── Draw boat icon ────────────────────────────────────────────────────────
-    if (has_gps && has_anchor) {
-        float north = (own_lat - ref_lat) * 111111.0f;
-        float east  = (own_lon - ref_lon) * 111111.0f * cosf(ref_lat * (float)DEG_TO_RAD);
-        int bx2 = CX  + (int)(east  * px_per_m);
-        int by2 = MAP_CY - (int)(north * px_per_m);
-        // Clamp to BOAT_CLIP_R from map centre
-        float d = sqrtf((float)((bx2 - CX) * (bx2 - CX) + (by2 - MAP_CY) * (by2 - MAP_CY)));
-        if (d > BOAT_CLIP_R) {
-            bx2 = CX  + (int)((bx2 - CX)  * BOAT_CLIP_R / d);
-            by2 = MAP_CY + (int)((by2 - MAP_CY) * BOAT_CLIP_R / d);
+        // ── Draw boat icon ────────────────────────────────────────────────────────
+        if (has_gps && has_anchor) {
+            float north = (own_lat - ref_lat) * 111111.0f;
+            float east  = (own_lon - ref_lon) * 111111.0f * cosf(ref_lat * (float)DEG_TO_RAD);
+            int bx2 = CX  + (int)(east  * px_per_m);
+            int by2 = MAP_CY - (int)(north * px_per_m);
+            // Clamp to BOAT_CLIP_R from map centre
+            float d = sqrtf((float)((bx2 - CX) * (bx2 - CX) + (by2 - MAP_CY) * (by2 - MAP_CY)));
+            if (d > BOAT_CLIP_R) {
+                bx2 = CX  + (int)((bx2 - CX)  * BOAT_CLIP_R / d);
+                by2 = MAP_CY + (int)((by2 - MAP_CY) * BOAT_CLIP_R / d);
+            }
+            float cog = isnan(cog_deg) ? 0.0f : cog_deg;
+            canvas_arrow(a_canvas[n], bx2, by2, cog, BOAT_COL);
         }
-        float cog = isnan(cog_deg) ? 0.0f : cog_deg;
-        canvas_arrow(a_canvas[n], bx2, by2, cog, BOAT_COL);
-    }
 
-    lv_obj_invalidate(a_canvas[n]);
+        lv_obj_invalidate(a_canvas[n]);
+        a_prev_plot[n] = plot;
+        a_map_drawn[n] = true;
+        Lvgl_RecordRender(false, (uint32_t)esp_timer_get_time() - render_start);
+    }
 
     // ── Status label ──────────────────────────────────────────────────────────
     if (!a_status_lbl[n]) return;
@@ -723,17 +746,17 @@ void anchor_display_update(int n, float own_lat, float own_lon,
         snprintf(buf, sizeof(buf), "%.0fm  %.0f\xc2\xb0  Max:%.0fm",
             dist_m, brg_from, g_state[n].max_drift_m);
     }
-    lv_label_set_text(a_status_lbl[n], buf);
+    canvas_label_if_changed(a_status_lbl[n], buf);
 
     // ── Depth label ───────────────────────────────────────────────────────────
     if (a_depth_lbl[n]) {
         if (!isnan(depth_m)) {
             char dbuf[32];
             snprintf(dbuf, sizeof(dbuf), "D: %.1fm", depth_m);
-            lv_label_set_text(a_depth_lbl[n], dbuf);
+            canvas_label_if_changed(a_depth_lbl[n], dbuf);
             a_depth_lbl_used[n] = true;
         } else if (!a_depth_lbl_used[n]) {
-            lv_label_set_text(a_depth_lbl[n], "");
+            canvas_label_if_changed(a_depth_lbl[n], "");
         }
     }
 }
