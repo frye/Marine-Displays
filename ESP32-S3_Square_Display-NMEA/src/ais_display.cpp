@@ -9,6 +9,7 @@
 #include "signalk_config.h"
 #include "ui.h"
 #include "screen_config_c_api.h"
+#include "network_setup.h"
 #include "unit_convert.h"
 #include <Arduino.h>
 #include <math.h>
@@ -113,6 +114,8 @@ static uint16_t* g_plot_src = psram_array<uint16_t>(AIS_MAX_TARGETS);  // plotte
 static lv_point_t a_press_pt[NUM_SCREENS] = {};
 static lv_obj_t* a_swipe[NUM_SCREENS]    = {};  // the screen's swipe overlay
 static lv_obj_t* a_info_btn[NUM_SCREENS] = {};
+static lv_obj_t* a_zoom_in_btn[NUM_SCREENS] = {};
+static lv_obj_t* a_zoom_out_btn[NUM_SCREENS] = {};
 static lv_obj_t* a_card[NUM_SCREENS]     = {};
 static lv_obj_t* a_prev_btn[NUM_SCREENS] = {};
 static lv_obj_t* a_next_btn[NUM_SCREENS] = {};
@@ -121,7 +124,9 @@ static lv_obj_t* a_card_val[NUM_SCREENS][6] = {};
 static lv_obj_t* a_card_status[NUM_SCREENS] = {};
 static lv_obj_t* a_card_count[NUM_SCREENS]  = {};
 
-enum AisTouch { TOUCH_NONE, TOUCH_RADAR, TOUCH_INFO, TOUCH_CLOSE, TOUCH_PREV, TOUCH_NEXT };
+enum AisTouch { TOUCH_NONE, TOUCH_RADAR, TOUCH_INFO, TOUCH_CLOSE, TOUCH_PREV, TOUCH_NEXT,
+                TOUCH_ZOOM_IN, TOUCH_ZOOM_OUT };
+static const int AIS_BUTTON_SIZE = 44;
 static const int TAP_SLOP_PX = 15;  // more movement than this is a swipe, not a tap
 static const uint32_t TAP_BOUNCE_MS = 200;  // re-press sooner than this is contact bounce
 static const int TAP_HIT_PX  = 24;  // how close a tap must be to a vessel
@@ -283,11 +288,32 @@ static void ais_info_show(int n) {
     show(a_next_btn[n], arrows);
 }
 
+static void ais_zoom_update(int n) {
+    const uint8_t range = screen_configs[n].graph_time_range;
+    auto enable = [](lv_obj_t* button, bool enabled) {
+        if (!button) return;
+        if (enabled) lv_obj_clear_state(button, LV_STATE_DISABLED);
+        else lv_obj_add_state(button, LV_STATE_DISABLED);
+    };
+    enable(a_zoom_in_btn[n], ais_range_step(range, true) != range);
+    enable(a_zoom_out_btn[n], ais_range_step(range, false) != range);
+}
+
 static void ais_tap(int n, int role, lv_point_t p) {
     AisInfo& s = a_info[n];
     const ais_select::Plotted* list = a_plotted[n];
     size_t count = list ? a_plotted_count[n] : 0;
     switch (role) {
+        case TOUCH_ZOOM_IN:
+        case TOUCH_ZOOM_OUT: {
+            uint8_t previous = screen_configs[n].graph_time_range;
+            uint8_t next = ais_range_step(previous, role == TOUCH_ZOOM_IN);
+            if (next == previous || !save_ais_range(n, next)) return;
+            ais_zoom_update(n);
+            canvas_label_if_changed(a_range_lbl[n], ais_range_preset(next)->label);
+            a_force_redraw[n] = true;
+            break;
+        }
         case TOUCH_INFO:
             s.open = true;
             s.mmsi = 0;
@@ -365,6 +391,7 @@ static lv_obj_t* ais_round_btn(lv_obj_t* parent, int n, int role, int x, int y, 
     lv_obj_set_style_bg_opa(btn, LV_OPA_90, 0);
     lv_obj_set_style_border_color(btn, lv_color_make(70, 110, 150), 0);
     lv_obj_set_style_border_width(btn, 2, 0);
+    lv_obj_set_style_opa(btn, LV_OPA_40, LV_STATE_DISABLED);
     lv_obj_set_ext_click_area(btn, 8);
     ais_touchable(btn, n, role);
     lv_obj_t* lbl = lv_label_create(btn);
@@ -378,14 +405,17 @@ static lv_obj_t* ais_round_btn(lv_obj_t* parent, int n, int role, int x, int y, 
 static void ais_info_create(int n) {
     const lv_color_t key_col = lv_color_make(140, 170, 200);
 
-    a_info_btn[n] = ais_round_btn(a_bg[n], n, TOUCH_INFO, 480 - 52, 480 - 52, 44, "i", &inter_24);
+    a_info_btn[n] = ais_round_btn(a_bg[n], n, TOUCH_INFO, 480 - 52, 480 - 52, AIS_BUTTON_SIZE, "i", &inter_24);
+    a_zoom_in_btn[n] = ais_round_btn(a_bg[n], n, TOUCH_ZOOM_IN, 480 - 52, 8, AIS_BUTTON_SIZE, "+", &inter_24);
+    a_zoom_out_btn[n] = ais_round_btn(a_bg[n], n, TOUCH_ZOOM_OUT, 480 - 52, 68, AIS_BUTTON_SIZE, "-", &inter_24);
+    ais_zoom_update(n);
     a_prev_btn[n] = ais_round_btn(a_bg[n], n, TOUCH_PREV, 6, 220, 40, LV_SYMBOL_LEFT, LV_FONT_DEFAULT);
     a_next_btn[n] = ais_round_btn(a_bg[n], n, TOUCH_NEXT, 434, 220, 40, LV_SYMBOL_RIGHT, LV_FONT_DEFAULT);
 
     lv_obj_t* card = a_card[n] = lv_obj_create(a_bg[n]);
     lv_obj_remove_style_all(card);
-    lv_obj_set_size(card, 232, 132);
-    lv_obj_set_pos(card, 240, 340);
+    lv_obj_set_size(card, 232, 154);
+    lv_obj_set_pos(card, 240, 318);
     lv_obj_set_style_radius(card, 10, 0);
     lv_obj_set_style_bg_color(card, lv_color_make(8, 24, 44), 0);
     lv_obj_set_style_bg_opa(card, LV_OPA_90, 0);
@@ -401,20 +431,19 @@ static void ais_info_create(int n) {
         lv_obj_set_pos(l, x, y);
         return l;
     };
-    a_card_title[n] = label(12, 8, &inter_16, col_highlight(), "");
+    a_card_title[n] = label(12, 18, &inter_16, col_highlight(), "");
     lv_label_set_long_mode(a_card_title[n], LV_LABEL_LONG_DOT);
-    lv_obj_set_width(a_card_title[n], 176);
+    lv_obj_set_width(a_card_title[n], 156);
 
-    lv_obj_t* close = ais_round_btn(card, n, TOUCH_CLOSE, 196, 6, 28, LV_SYMBOL_CLOSE, LV_FONT_DEFAULT);
-    lv_obj_set_style_border_width(close, 1, 0);
+    ais_round_btn(card, n, TOUCH_CLOSE, 180, 6, AIS_BUTTON_SIZE, "x", &inter_24);
 
     static const char* const keys[6] = {"RANGE", "SOG", "CPA", "BEARING", "COG", "TCPA"};
     for (int i = 0; i < 6; ++i) {
-        int x = 12 + (i % 3) * 74, y = 34 + (i / 3) * 38;
+        int x = 12 + (i % 3) * 74, y = 56 + (i / 3) * 38;
         label(x, y, LV_FONT_DEFAULT, key_col, keys[i]);
         a_card_val[n][i] = label(x, y + 14, &inter_16, lv_color_white(), "--");
     }
-    a_card_status[n] = label(12, 112, LV_FONT_DEFAULT, col_stationary(), "");
+    a_card_status[n] = label(12, 134, LV_FONT_DEFAULT, col_stationary(), "");
     a_card_count[n] = label(0, 0, LV_FONT_DEFAULT, lv_color_make(200, 200, 200), "");
     lv_obj_align(a_card_count[n], LV_ALIGN_BOTTOM_RIGHT, -12, -8);
 
@@ -557,7 +586,7 @@ void ais_display_create(int n) {
     lv_color_t green = lv_color_make(100, 200, 100);
     lv_color_t grey  = lv_color_make(200, 200, 200);
     make_label(a_range_lbl[n], "",        green, LV_ALIGN_TOP_LEFT,     8,   8);
-    make_label(a_tgt_lbl[n],   "TGT: 0", green, LV_ALIGN_TOP_RIGHT,   -8,  8);
+    make_label(a_tgt_lbl[n],   "TGT: 0", green, LV_ALIGN_TOP_RIGHT,  -68,  8);
     make_label(a_cog_lbl[n],   "COG ---", grey,  LV_ALIGN_BOTTOM_LEFT,  8, -28);
     make_label(a_sog_lbl[n],   "SOG ---", grey,  LV_ALIGN_BOTTOM_LEFT,  8,  -8);
 
@@ -843,6 +872,7 @@ void ais_display_destroy(int n) {
     a_tgt_lbl[n] = NULL;
     a_swipe[n] = NULL;
     a_info_btn[n] = a_card[n] = a_prev_btn[n] = a_next_btn[n] = NULL;
+    a_zoom_in_btn[n] = a_zoom_out_btn[n] = NULL;
     a_card_title[n] = a_card_status[n] = a_card_count[n] = NULL;
     for (auto& v : a_card_val[n]) v = NULL;
     free(a_plotted[n]);  // psram_array uses heap_caps_calloc/calloc; both free() safely

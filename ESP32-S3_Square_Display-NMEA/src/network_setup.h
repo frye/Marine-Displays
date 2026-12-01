@@ -83,6 +83,9 @@ std::vector<String> get_all_signalk_paths();
 // Load persisted preferences and screen configs (from NVS or SD fallback)
 void load_preferences();
 
+// Persist just this AIS screen's range; leave the runtime setting unchanged on failure.
+bool save_ais_range(int screen_idx, uint8_t range);
+
 // Dump loaded `screen_configs` to the log for debugging
 void dump_screen_configs();
 

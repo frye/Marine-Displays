@@ -24,6 +24,7 @@
 #include <SD_MMC.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <stddef.h>
 #include <Update.h>
 #include <esp_ota_ops.h>
 #include "attitude_display.h"
@@ -510,6 +511,67 @@ extern uint8_t LCD_Backlight;
 // UI control helpers (implemented in ui.c)
 extern "C" int ui_get_current_screen(void);
 extern "C" void ui_set_screen(int screen_num);
+
+bool save_ais_range(int screen_idx, uint8_t range) {
+    if (screen_idx < 0 || screen_idx >= NUM_SCREENS ||
+        screen_configs[screen_idx].display_type != DISPLAY_TYPE_AIS ||
+        range >= sizeof(ais_range_presets) / sizeof(ais_range_presets[0])) {
+        Serial.println("[AIS] Invalid range save request");
+        return false;
+    }
+    ScreenConfig& config = screen_configs[screen_idx];
+    const uint8_t previous = config.graph_time_range;
+    if (previous == range) return true;
+    config.graph_time_range = range;
+    bool saved = false;
+    if (SD_MMC.cardType() != CARD_NONE) {
+        const char* path = "/config/screens.bin";
+        const bool exists = SD_MMC.exists(path);
+        if (SD_MMC.exists("/config") || SD_MMC.mkdir("/config")) {
+            File file = SD_MMC.open(path, exists ? "r+" : FILE_WRITE);
+            if (file) {
+                const size_t total = sizeof(ScreenConfig) * NUM_SCREENS;
+                if (exists) {
+                    // SD overrides NVS on load. Patch only the range byte so
+                    // other screens and settings in the canonical file stay intact.
+                    const size_t offset = screen_idx * sizeof(ScreenConfig)
+                                        + offsetof(ScreenConfig, graph_time_range);
+                    saved = file.size() == total && file.seek(offset)
+                         && file.write(&range, sizeof(range)) == sizeof(range);
+                } else {
+                    saved = file.write((const uint8_t*)screen_configs, total) == total;
+                }
+                file.flush();
+                file.close();
+                if (saved) {
+                    File check = SD_MMC.open(path, FILE_READ);
+                    const size_t offset = screen_idx * sizeof(ScreenConfig)
+                                        + offsetof(ScreenConfig, graph_time_range);
+                    saved = check && check.size() == total && check.seek(offset)
+                         && check.read() == range;
+                    check.close();
+                }
+                if (!saved && !exists) SD_MMC.remove(path);
+            }
+        }
+    } else {
+        nvs_handle_t handle;
+        esp_err_t err = nvs_open(PREF_NAMESPACE, NVS_READWRITE, &handle);
+        if (err == ESP_OK) {
+            char key[16];
+            snprintf(key, sizeof(key), "screen%d", screen_idx);
+            err = nvs_set_blob(handle, key, &config, sizeof(config));
+            if (err == ESP_OK) err = nvs_commit(handle);
+            nvs_close(handle);
+        }
+        saved = err == ESP_OK;
+    }
+    if (!saved) {
+        config.graph_time_range = previous;
+        Serial.printf("[AIS] Range save failed on screen %d; range unchanged\n", screen_idx + 1);
+    }
+    return saved;
+}
 
 void save_preferences(bool skip_screen_blobs = false) {
     preferences.end();

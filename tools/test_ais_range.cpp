@@ -21,6 +21,8 @@ int main() {
         assert(std::strcmp(preset->label, expected_labels[i]) == 0);
         assert(preset->nautical_miles > previous_range);
         previous_range = preset->nautical_miles;
+        assert(ais_range_step(id, true) == expected_ids[i > 0 ? i - 1 : 0]);
+        assert(ais_range_step(id, false) == expected_ids[i + 1 < option_count ? i + 1 : i]);
     }
 
     const float previous_ranges[] = {0.1f, 0.5f, 1.0f, 2.0f, 5.0f, 10.0f, 20.0f};
@@ -46,6 +48,20 @@ int main() {
     assert(!ais_range_project(0.26f * AIS_NM_TO_METRES, range_m, &fraction));
     assert(ais_range_preset(8) == ais_range_preset(AIS_RANGE_5NM));
     assert(ais_range_preset(255) == ais_range_preset(AIS_RANGE_5NM));
+    assert(ais_range_step(255, true) == AIS_RANGE_2NM);
+    assert(ais_range_step(255, false) == AIS_RANGE_10NM);
+
+    uint8_t range_id = AIS_RANGE_0_1NM;
+    for (size_t i = 1; i < option_count; ++i) {
+        range_id = ais_range_step(range_id, false);
+        assert(range_id == expected_ids[i]);
+    }
+    assert(ais_range_step(range_id, false) == range_id);
+    for (size_t i = option_count - 1; i > 0; --i) {
+        range_id = ais_range_step(range_id, true);
+        assert(range_id == expected_ids[i - 1]);
+    }
+    assert(ais_range_step(range_id, true) == range_id);
 
     std::puts("AIS range selection, compatibility and projection tests passed");
     return 0;

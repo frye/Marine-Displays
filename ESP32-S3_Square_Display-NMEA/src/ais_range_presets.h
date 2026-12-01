@@ -46,6 +46,19 @@ static inline const AisRangePreset* ais_range_preset(uint8_t id) {
     return &ais_range_presets[id];
 }
 
+static inline uint8_t ais_range_step(uint8_t id, bool zoom_in) {
+    if (id >= sizeof(ais_range_presets) / sizeof(ais_range_presets[0]))
+        id = AIS_RANGE_5NM;
+    const unsigned count = sizeof(ais_range_options) / sizeof(ais_range_options[0]);
+    for (unsigned i = 0; i < count; ++i) {
+        if (ais_range_options[i] != id) continue;
+        if (zoom_in && i > 0) return ais_range_options[i - 1];
+        if (!zoom_in && i + 1 < count) return ais_range_options[i + 1];
+        return id;
+    }
+    return id;
+}
+
 static inline bool ais_range_project(float distance_m, float range_m, float* fraction) {
     if (distance_m > range_m) return false;
     *fraction = distance_m / range_m;
