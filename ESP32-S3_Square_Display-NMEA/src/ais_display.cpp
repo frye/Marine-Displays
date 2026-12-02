@@ -593,6 +593,9 @@ void ais_display_create(int n) {
     // The screen's swipe overlay: a full-screen clickable plain object made by
     // ui_ScreenN.c. Our touch objects forward to it so swipes still work.
     a_swipe[n] = NULL;
+    // Sizes are only resolved on the next layout pass; without this the
+    // overlay can still read as 0x0 here and swipes stop working on AIS.
+    lv_obj_update_layout(scr);
     for (uint32_t i = 0; i < lv_obj_get_child_cnt(scr); ++i) {
         lv_obj_t* c = lv_obj_get_child(scr, i);
         if (c != a_bg[n] && lv_obj_check_type(c, &lv_obj_class)
