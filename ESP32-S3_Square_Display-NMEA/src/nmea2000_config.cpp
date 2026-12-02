@@ -412,15 +412,28 @@ static uint32_t seen_bits[8];
 static volatile bool     seen_dirty    = false;
 static volatile uint32_t seen_dirty_ms = 0;
 static uint32_t          seen_saved_ms = 0;
+// Keeps a bit and its dirty flag together: the CAN task marks fields while the
+// loop task clears or snapshots them. Held only around RAM, never NVS.
+static portMUX_TYPE seen_mux = portMUX_INITIALIZER_UNLOCKED;
 
 static void n2k_mark_seen(N2kField f) {
     int i = (int)f;
     if (i <= 0 || i >= (int)N2K_FIELD_COUNT) return;
     uint32_t mask = 1u << (i & 31);
     if (__atomic_load_n(&seen_bits[i >> 5], __ATOMIC_RELAXED) & mask) return;
+    portENTER_CRITICAL(&seen_mux);
     __atomic_fetch_or(&seen_bits[i >> 5], mask, __ATOMIC_RELAXED);
     seen_dirty_ms = millis();
     seen_dirty = true;
+    portEXIT_CRITICAL(&seen_mux);
+}
+
+// A failed save or clear leaves the flash out of date; flag it so the service retries.
+static void n2k_seen_retry() {
+    portENTER_CRITICAL(&seen_mux);
+    seen_dirty_ms = millis();
+    seen_dirty = true;
+    portEXIT_CRITICAL(&seen_mux);
 }
 
 bool n2k_field_seen(N2kField f) {
@@ -464,25 +477,38 @@ void n2k_seen_service() {
     uint32_t now = millis();
     if (now - seen_saved_ms < SEEN_MIN_WRITE_MS) return;
     if (now - seen_dirty_ms < SEEN_SETTLE_MS && now - seen_saved_ms < SEEN_FORCE_WRITE_MS) return;
-    seen_dirty = false;                  // cleared first: a new field during the write sets it again
     seen_saved_ms = now;
     uint32_t tmp[8];
+    // Snapshot and clear the flag together: a field detected during the write sets it again
+    portENTER_CRITICAL(&seen_mux);
+    seen_dirty = false;
     for (int i = 0; i < 8; i++) tmp[i] = __atomic_load_n(&seen_bits[i], __ATOMIC_RELAXED);
+    portEXIT_CRITICAL(&seen_mux);
+    bool ok = false;
     Preferences p;
     if (p.begin(SEEN_NS, false)) {
-        if (p.putBytes(SEEN_KEY, tmp, sizeof(tmp)) != sizeof(tmp)) seen_dirty = true;
+        ok = p.putBytes(SEEN_KEY, tmp, sizeof(tmp)) == sizeof(tmp);
         p.end();
     }
+    if (!ok) n2k_seen_retry();
 }
 
 void n2k_seen_clear() {
+    portENTER_CRITICAL(&seen_mux);
     for (int i = 0; i < 8; i++) __atomic_store_n(&seen_bits[i], 0, __ATOMIC_RELAXED);
     seen_dirty = false;
+    portEXIT_CRITICAL(&seen_mux);
     portENTER_CRITICAL(&unsupported_mux);
     memset(unsupported_pgns, 0, sizeof(unsupported_pgns));
     portEXIT_CRITICAL(&unsupported_mux);
+    bool ok = false;
     Preferences p;
-    if (p.begin(SEEN_NS, false)) { p.remove(SEEN_KEY); p.end(); }
+    if (p.begin(SEEN_NS, false)) {
+        ok = !p.isKey(SEEN_KEY) || p.remove(SEEN_KEY);
+        p.end();
+    }
+    // The service then rewrites the (empty) bitmap instead of the old one coming back after a reboot
+    if (!ok) n2k_seen_retry();
 }
 
 String n2k_seen_json() {
@@ -532,7 +558,7 @@ static void derive_apparent_wind_direction(N2kField field, float value) {
         hdg = value; hdg_ms = now; hdg_true = g_n2k_heading_true;
     } else if (field == N2K_MAGNETIC_VARIATION || field == N2K_MAGNETIC_VARIATION_HDG) {
         variation_deg = value * (180.0f / (float)PI); variation_ms = now;   // rad
-        return;
+        if (hdg_true) return;   // variation only matters for a magnetic heading
     } else {
         return;
     }

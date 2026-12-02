@@ -142,6 +142,27 @@ const flush = () => new Promise(r => setImmediate(r));
   assert.equal(p.elements.g0_t.style.display, 'inline-block');
   assert.equal(p.elements.g0_t.value, 'environment.wind.speedApparent');
 
+  // Custom being edited survives re-populating: an unfinished choice (the hidden
+  // input still holds the earlier field), a typed path, and an emptied box
+  p = newPage();
+  s = p.addSelect('g0', '11');
+  p.run('populateN2kSelects(document.getElementById("screen-content"))');
+  p.elements.g0_t.style.display = 'inline-block';      // what picking Custom does
+  s.value = '__custom__';
+  p.run('n2kToggleAll(true)');
+  assert.equal(s.value, '__custom__');
+  assert.equal(p.elements.g0_t.style.display, 'inline-block');
+  p.elements.g0_t.value = '12';                        // typed text that looks like a field id
+  p.elements.g0_v.value = '12';
+  p.run('populateN2kSelects(document.getElementById("screen-content"))');
+  assert.equal(s.value, '__custom__');
+  assert.equal(p.elements.g0_t.value, '12');
+  p.elements.g0_t.value = '';                          // emptied: must not fall back to data-val
+  p.elements.g0_v.value = '';
+  p.run('populateN2kSelects(document.getElementById("screen-content"))');
+  assert.equal(s.value, '__custom__');
+  assert.equal(p.elements.g0_v.value, '');
+
   // Refresh: new fields appear, throttled to once per 5 s, forced bypasses it
   p = newPage([], []);
   s = p.addSelect('g0', '0');

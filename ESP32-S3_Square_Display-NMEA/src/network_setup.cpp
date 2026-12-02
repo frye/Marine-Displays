@@ -1245,24 +1245,28 @@ void handle_gauges_page() {
     // Populate all .n2k-sel selects within a given DOM root element.
     // The current value is read from the hidden input, so re-populating keeps
     // unsaved edits; data-val is only the initial value. A value that is not
-    // an option (a raw path) selects "Custom path...".
+    // an option (a raw path) selects "Custom path...". A visible text box means
+    // Custom is being edited: it stays selected, even while the box is empty.
     html += "function populateN2kSelects(root){\n";
     html += "  var sels=(root||document).querySelectorAll('.n2k-sel');\n";
     html += "  for(var i=0;i<sels.length;i++){\n";
     html += "    var sel=sels[i];\n";
     html += "    var hid=document.getElementById(sel.id.replace(/_s$/,'_v'));\n";
     html += "    var txt=document.getElementById(sel.id.replace(/_s$/,'_t'));\n";
-    html += "    var val=(hid&&hid.value)||sel.getAttribute('data-val')||'0';\n";
-    html += "    var opts=n2kOptions(val);\n";
+    html += "    var custom=!!(txt&&txt.style.display!=='none');\n";
+    html += "    var val=custom?txt.value:(hid?hid.value:(sel.getAttribute('data-val')||'0'));\n";
+    html += "    var opts=n2kOptions(custom?'':val);\n";
     html += "    sel.innerHTML='';\n";
     html += "    var found=false;\n";
     html += "    for(var j=0;j<opts.length;j++){\n";
     html += "      var op=document.createElement('option');\n";
     html += "      op.value=opts[j][0];op.textContent=opts[j][1];\n";
     html += "      sel.appendChild(op);\n";
-    html += "      if(opts[j][0]===val){sel.selectedIndex=j;found=true;}\n";
+    html += "      if(!custom&&opts[j][0]===val){sel.selectedIndex=j;found=true;}\n";
     html += "    }\n";
-    html += "    if(!found&&val!=='0'&&val!==''){\n";
+    html += "    if(custom){\n";
+    html += "      sel.value='__custom__';\n";
+    html += "    }else if(!found&&val!=='0'&&val!==''){\n";
     html += "      sel.value='__custom__';\n";
     html += "      if(txt){txt.style.display='inline-block';txt.value=val;}\n";
     html += "      if(hid)hid.value=val;\n";
