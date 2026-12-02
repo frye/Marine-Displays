@@ -13,6 +13,7 @@
 #include "ais_display.h"            // ais_n2k_update_position/name
 #include "NMEA2000_esp32_twai.h"  // Our local TWAI driver for ESP32-S3
 #include "n2k_gateway.h"          // Optional: same data from a WiFi gateway
+#include <Preferences.h>
 #include <N2kMessages.h>
 #include <N2kMessagesEnumToStr.h>
 #include <freertos/FreeRTOS.h>
@@ -110,6 +111,7 @@ const char* n2k_field_label(N2kField f) {
         case N2K_WIND_SPEED_TRUE:     return "Wind Speed True [130306]";
         case N2K_WIND_ANGLE_TRUE:     return "Wind Angle True [130306]";
         case N2K_WIND_DIRECTION_TRUE: return "Wind Direction True [130306]";
+        case N2K_WIND_DIRECTION_APPARENT: return "Wind Direction Apparent [derived]";
         case N2K_CURRENT_SET:         return "Current Set [130577]";
         case N2K_CURRENT_DRIFT:       return "Current Drift [130577]";
         // Environment
@@ -229,6 +231,7 @@ const char* n2k_field_unit(N2kField f) {
         case N2K_WIND_SPEED_TRUE:     return "m/s";
         case N2K_WIND_ANGLE_TRUE:     return "";
         case N2K_WIND_DIRECTION_TRUE: return "";   // already degrees
+        case N2K_WIND_DIRECTION_APPARENT: return "";   // already degrees
         case N2K_CURRENT_SET:         return "";   // already degrees
         case N2K_CURRENT_DRIFT:       return "m/s";
         // Environment
@@ -395,10 +398,157 @@ N2kField n2k_field_from_stored(const String& stored) {
     return n2k_field_from_path(stored);
 }
 
+// ── Fields seen on the wire ──────────────────────────────────────────
+// One bit per N2kField, set when its first value arrives. Persisted so the
+// Gauges dropdown keeps offering those fields after a reboot.
+static_assert(N2K_FIELD_COUNT <= 256, "seen bitmap holds 256 fields");
+static const char*    SEEN_NS            = "n2kseen";
+static const char*    SEEN_KEY           = "bits";
+static const uint32_t SEEN_SETTLE_MS     = 30000;   // no new field for this long
+static const uint32_t SEEN_MIN_WRITE_MS  = 60000;   // never write more often
+static const uint32_t SEEN_FORCE_WRITE_MS = 300000; // ...but not later than this
+
+static uint32_t seen_bits[8];
+static volatile bool     seen_dirty    = false;
+static volatile uint32_t seen_dirty_ms = 0;
+static uint32_t          seen_saved_ms = 0;
+
+static void n2k_mark_seen(N2kField f) {
+    int i = (int)f;
+    if (i <= 0 || i >= (int)N2K_FIELD_COUNT) return;
+    uint32_t mask = 1u << (i & 31);
+    if (__atomic_load_n(&seen_bits[i >> 5], __ATOMIC_RELAXED) & mask) return;
+    __atomic_fetch_or(&seen_bits[i >> 5], mask, __ATOMIC_RELAXED);
+    seen_dirty_ms = millis();
+    seen_dirty = true;
+}
+
+bool n2k_field_seen(N2kField f) {
+    int i = (int)f;
+    if (i <= 0 || i >= (int)N2K_FIELD_COUNT) return false;
+    return __atomic_load_n(&seen_bits[i >> 5], __ATOMIC_RELAXED) & (1u << (i & 31));
+}
+
+// PGNs that arrive but have no decoder, for the diagnostic line on the Gauges page
+struct UnsupportedPgn { uint32_t pgn; uint32_t count; };
+static UnsupportedPgn unsupported_pgns[16];
+static portMUX_TYPE unsupported_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static void note_unsupported_pgn(uint32_t pgn) {
+    portENTER_CRITICAL(&unsupported_mux);
+    int slot = -1;
+    bool found = false;
+    for (int i = 0; i < 16; i++) {
+        if (unsupported_pgns[i].pgn == pgn) { unsupported_pgns[i].count++; found = true; break; }
+        if (slot < 0 && unsupported_pgns[i].pgn == 0) slot = i;
+    }
+    if (!found && slot >= 0) unsupported_pgns[slot] = { pgn, 1 };
+    portEXIT_CRITICAL(&unsupported_mux);
+}
+
+void n2k_seen_load() {
+    Preferences p;
+    if (!p.begin(SEEN_NS, true)) return;
+    uint32_t tmp[8];
+    if (p.getBytesLength(SEEN_KEY) == sizeof(tmp) &&
+        p.getBytes(SEEN_KEY, tmp, sizeof(tmp)) == sizeof(tmp)) {
+        for (int i = 0; i < 8; i++) __atomic_fetch_or(&seen_bits[i], tmp[i], __ATOMIC_RELAXED);
+    }
+    p.end();
+}
+
+// Flash writes can stall the display, so wait for the set to settle and
+// write at most once a minute.
+void n2k_seen_service() {
+    if (!seen_dirty) return;
+    uint32_t now = millis();
+    if (now - seen_saved_ms < SEEN_MIN_WRITE_MS) return;
+    if (now - seen_dirty_ms < SEEN_SETTLE_MS && now - seen_saved_ms < SEEN_FORCE_WRITE_MS) return;
+    seen_dirty = false;                  // cleared first: a new field during the write sets it again
+    seen_saved_ms = now;
+    uint32_t tmp[8];
+    for (int i = 0; i < 8; i++) tmp[i] = __atomic_load_n(&seen_bits[i], __ATOMIC_RELAXED);
+    Preferences p;
+    if (p.begin(SEEN_NS, false)) {
+        if (p.putBytes(SEEN_KEY, tmp, sizeof(tmp)) != sizeof(tmp)) seen_dirty = true;
+        p.end();
+    }
+}
+
+void n2k_seen_clear() {
+    for (int i = 0; i < 8; i++) __atomic_store_n(&seen_bits[i], 0, __ATOMIC_RELAXED);
+    seen_dirty = false;
+    portENTER_CRITICAL(&unsupported_mux);
+    memset(unsupported_pgns, 0, sizeof(unsupported_pgns));
+    portEXIT_CRITICAL(&unsupported_mux);
+    Preferences p;
+    if (p.begin(SEEN_NS, false)) { p.remove(SEEN_KEY); p.end(); }
+}
+
+String n2k_seen_json() {
+    String out;
+    out.reserve(512);
+    out = "{\"seen\":[";
+    bool first = true;
+    for (int i = 1; i < (int)N2K_FIELD_COUNT; i++) {
+        if (!n2k_field_seen((N2kField)i)) continue;
+        if (!first) out += ',';
+        out += i;
+        first = false;
+    }
+    UnsupportedPgn snap[16];
+    portENTER_CRITICAL(&unsupported_mux);
+    memcpy(snap, unsupported_pgns, sizeof(snap));
+    portEXIT_CRITICAL(&unsupported_mux);
+    out += "],\"unsup\":[";
+    first = true;
+    for (int i = 0; i < 16; i++) {
+        if (snap[i].pgn == 0) continue;
+        if (!first) out += ',';
+        out += '[';  out += snap[i].pgn;  out += ',';  out += snap[i].count;  out += ']';
+        first = false;
+    }
+    out += "]}";
+    return out;
+}
+
 // ── Route a decoded value to every gauge/number slot that wants this field ──
 volatile int g_n2k_heading_true = 0;
 
+static void route_value(N2kField field, float value);
+
+// Apparent wind direction (north-referenced) isn't sent by any PGN or
+// sentence: derive it from the apparent wind angle and the heading, true or
+// magnetic + variation like the Wind screen. Skipped without a usable heading.
+static void derive_apparent_wind_direction(N2kField field, float value) {
+    static float awa = NAN, hdg = NAN, variation_deg = NAN;
+    static uint32_t awa_ms = 0, hdg_ms = 0, variation_ms = 0;
+    static bool hdg_true = false;
+    const uint32_t STALE_MS = 5000, VARIATION_STALE_MS = 600000;
+    uint32_t now = millis();
+    if (field == N2K_WIND_ANGLE_APPARENT) {
+        awa = value; awa_ms = now;
+    } else if (field == N2K_HEADING) {
+        hdg = value; hdg_ms = now; hdg_true = g_n2k_heading_true;
+    } else if (field == N2K_MAGNETIC_VARIATION || field == N2K_MAGNETIC_VARIATION_HDG) {
+        variation_deg = value * (180.0f / (float)PI); variation_ms = now;   // rad
+        return;
+    } else {
+        return;
+    }
+    if (isnan(awa) || isnan(hdg) || now - awa_ms > STALE_MS || now - hdg_ms > STALE_MS) return;
+    float h = hdg;
+    if (!hdg_true) {
+        if (isnan(variation_deg) || now - variation_ms > VARIATION_STALE_MS) return;
+        h += variation_deg;
+    }
+    float d = fmodf(awa + h, 360.0f);
+    if (d < 0) d += 360.0f;
+    route_value(N2K_WIND_DIRECTION_APPARENT, d);
+}
+
 static void route_value(N2kField field, float value) {
+    n2k_mark_seen(field);
     // Check the 10 gauge parameter slots
     for (int i = 0; i < TOTAL_PARAMS; i++) {
         String path = get_signalk_path_by_index(i);
@@ -421,6 +571,7 @@ static void route_value(N2kField field, float value) {
         if (bracket > 0) lbl = lbl.substring(0, bracket);
         set_sensor_description_by_path(key, lbl);
     }
+    derive_apparent_wind_direction(field, value);
 }
 
 void n2k_ingest_value(N2kField field, float value) {
@@ -997,7 +1148,7 @@ static void handle_n2k_msg(const tN2kMsg& msg) {
         case 130316: handle_temperature_ext(msg);   break;
         case 130576: handle_trim_tab(msg);          break;
         case 130577: handle_direction_data(msg);    break;
-        default: break;
+        default: note_unsupported_pgn(msg.PGN);     break;
     }
 }
 
