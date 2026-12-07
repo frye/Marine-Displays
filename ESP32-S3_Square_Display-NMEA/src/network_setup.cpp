@@ -25,8 +25,10 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <Update.h>
 #include <esp_ota_ops.h>
+#include <esp_system.h>
 #include "attitude_display.h"
 
 // ...existing code...
@@ -225,6 +227,7 @@ void handle_assets_delete();
 void handle_ota_page();
 void handle_ota_upload();
 void handle_ota_post();
+void handle_factory_reset();
 // Hot-update helper (apply backgrounds/icons at runtime)
 extern bool apply_all_screen_visuals();
 
@@ -247,6 +250,8 @@ uint16_t wifi_wait_sec = WIFI_WAIT_DEFAULT;
 String saved_own_mmsi = "";
 // 10 SignalK paths: [screen][gauge] => idx = s*2+g
 String signalk_paths[NUM_SCREENS * 2];
+static uint32_t factory_reset_token = 0;
+static bool skip_sd_config_load = false;
 
 // Custom display labels — up to 4 per screen, stored in /config/screen_labels.txt.
 // Slot mapping per screen (index = screen_idx * 4 + slot):
@@ -551,6 +556,70 @@ static void scan_sd_assets() {
 const char* SETTINGS_NAMESPACE = "settings";
 const char* PREF_NAMESPACE = "gaugeconfig";
 
+static bool clear_sd_config_files() {
+    if (SD_MMC.cardType() == CARD_NONE) return false;
+
+    static const char* const paths[] = {
+        "/config/screens.bin",
+        "/config/screens.bin.tmp",
+        "/config/signalk_paths.txt",
+        "/config/signalk_paths.tmp",
+        "/config/screen_labels.txt",
+        "/config/screen_labels.tmp",
+        "/config/.nvs_repaired",
+        "/config/nvs_backup_settings.txt",
+        "/config/nvs_backup_screens.bin",
+    };
+    for (const char* path : paths) {
+        if (SD_MMC.exists(path) && !SD_MMC.remove(path)) {
+            Serial.printf("[CONFIG RESET] Failed to remove %s\n", path);
+            return false;
+        }
+    }
+
+    char path[32];
+    for (int screen = 0; screen < NUM_SCREENS; ++screen) {
+        snprintf(path, sizeof(path), "/config/screen%d.bin", screen);
+        if (SD_MMC.exists(path) && !SD_MMC.remove(path)) {
+            Serial.printf("[CONFIG RESET] Failed to remove %s\n", path);
+            return false;
+        }
+    }
+    return true;
+}
+
+static void finish_pending_sd_config_reset() {
+    skip_sd_config_load = false;
+    Preferences state;
+    if (!state.begin("cfgreset", true)) return;
+    const bool pending = state.getBool("sd_pending", false);
+    state.end();
+    if (!pending) return;
+
+    skip_sd_config_load = true;
+    if (SD_MMC.cardType() == CARD_NONE) {
+        Serial.println("[CONFIG RESET] SD card absent; keeping reset pending and skipping SD config");
+        return;
+    }
+    if (!clear_sd_config_files()) {
+        Serial.println("[CONFIG RESET] SD cleanup failed; keeping reset pending and skipping SD config");
+        return;
+    }
+
+    if (!state.begin("cfgreset", false)) {
+        Serial.println("[CONFIG RESET] Could not clear pending SD cleanup marker");
+        return;
+    }
+    const bool removed = state.remove("sd_pending");
+    state.end();
+    if (removed) {
+        skip_sd_config_load = false;
+        Serial.println("[CONFIG RESET] Removed saved SD configuration");
+    } else {
+        Serial.println("[CONFIG RESET] SD config removed, but cleanup marker remains");
+    }
+}
+
 // Ensure ScreenConfig/screen_configs symbol visible
 #include "screen_config_c_api.h"
 
@@ -835,6 +904,8 @@ void save_preferences(bool skip_screen_blobs = false) {
 
 // Load preferences and screen configs from NVS or SD fallback
 void load_preferences() {
+    finish_pending_sd_config_reset();
+
     // Load settings (WiFi, Signalk) from SETTINGS_NAMESPACE
     preferences.end();
     if (preferences.begin(SETTINGS_NAMESPACE, true)) {
@@ -871,7 +942,7 @@ void load_preferences() {
         preferences.end();
     }
     // Fill in any missing SignalK paths from SD fallback file (per-path, not all-or-nothing)
-    {
+    if (!skip_sd_config_load) {
         const char *spfpath = "/config/signalk_paths.txt";
         if (SD_MMC.exists(spfpath)) {
             File spf = SD_MMC.open(spfpath, FILE_READ);
@@ -892,7 +963,7 @@ void load_preferences() {
     }
     // Load custom display labels from NVS. Displays set up before labels were
     // kept in NVS only have the SD copy, so fall back to that.
-    if (!load_custom_labels_nvs()) {
+    if (!load_custom_labels_nvs() && !skip_sd_config_load) {
         const char *lblpath = "/config/screen_labels.txt";
         if (SD_MMC.exists(lblpath)) {
             File lf = SD_MMC.open(lblpath, FILE_READ);
@@ -991,7 +1062,7 @@ void load_preferences() {
     bool restored_from_sd = false;
 
     // Try batch file first (written by current firmware)
-    if (SD_MMC.exists("/config/screens.bin")) {
+    if (!skip_sd_config_load && SD_MMC.exists("/config/screens.bin")) {
         File f = SD_MMC.open("/config/screens.bin", FILE_READ);
         if (f) {
             size_t total = sizeof(ScreenConfig) * NUM_SCREENS;
@@ -1028,7 +1099,7 @@ void load_preferences() {
     }
 
     // Backward compat: fall back to per-screen files if batch file absent
-    if (!restored_from_sd) {
+    if (!restored_from_sd && !skip_sd_config_load) {
         for (int s = 0; s < NUM_SCREENS; ++s) {
             char sdpath[64];
             snprintf(sdpath, sizeof(sdpath), "/config/screen%d.bin", s);
@@ -2816,6 +2887,11 @@ static String json_escape(const String& in) {
 
 
 void handle_network_page() {
+    factory_reset_token = esp_random();
+    if (factory_reset_token == 0) factory_reset_token = 1;
+    char reset_token[9];
+    snprintf(reset_token, sizeof(reset_token), "%08lx", (unsigned long)factory_reset_token);
+
     String html = "<html><head>";
     html += STYLE;
     html += "<title>Network Setup</title></head><body><div class='container'>";
@@ -2877,6 +2953,13 @@ void handle_network_page() {
     }
     html += "<div style='text-align:center;margin-top:16px;'><button class='tab-btn' type='submit' style='padding:10px 18px;'>Save & Reboot</button></div>";
     html += "</form>";
+
+    html += "<hr><h3>Reset settings</h3>"
+            "<p>This clears saved settings and screen layouts from NVS and <code>/config</code>. Files in <code>/assets</code> are kept. "
+            "After restart, connect to the setup hotspot and enter your Wi-Fi settings again.</p>"
+            "<form method='POST' action='/factory-reset' onsubmit=\"return confirm('Clear all saved settings and screen layouts? The display will restart.');\">"
+            "<input type='hidden' name='token' value='" + String(reset_token) + "'>"
+            "<button type='submit' style='background:#b71c1c;color:white;padding:10px 18px;'>Reset all settings</button></form>";
 
     html += "<p style='text-align:center; margin-top:10px;'><a href='/'>Back</a></p>";
 
@@ -2949,6 +3032,64 @@ void handle_network_page() {
 
     html += "</div></div></body></html>";
     config_server.send(200, "text/html", html);
+}
+
+void handle_factory_reset() {
+    if (config_server.method() != HTTP_POST) {
+        config_server.send(405, "text/plain", "Method Not Allowed");
+        return;
+    }
+
+    const String supplied_token = config_server.arg("token");
+    char* token_end = nullptr;
+    const unsigned long submitted_token = strtoul(supplied_token.c_str(), &token_end, 16);
+    if (factory_reset_token == 0 || token_end == supplied_token.c_str() ||
+        *token_end != '\0' || submitted_token != factory_reset_token) {
+        config_server.send(403, "text/plain", "Reset request expired. Reload the Network page and try again.");
+        return;
+    }
+    factory_reset_token = 0;
+
+    preferences.end();
+    esp_err_t err = nvs_flash_erase();
+    if (err != ESP_OK) {
+        Serial.printf("[CONFIG RESET] NVS erase failed: %s\n", esp_err_to_name(err));
+        config_server.send(500, "text/plain", "Could not erase NVS. The display was not restarted.");
+        return;
+    }
+    err = nvs_flash_init();
+    if (err != ESP_OK) {
+        Serial.printf("[CONFIG RESET] NVS reinitialization failed: %s\n", esp_err_to_name(err));
+        config_server.send(500, "text/plain", "NVS was erased but could not be reinitialized. Check the serial log.");
+        return;
+    }
+
+    Preferences state;
+    if (!state.begin("cfgreset", false)) {
+        config_server.send(500, "text/plain", "NVS was erased, but the SD cleanup marker could not be created.");
+        return;
+    }
+    const size_t marker_size = state.putBool("sd_pending", true);
+    state.end();
+    if (marker_size != 1) {
+        config_server.send(500, "text/plain", "NVS was erased, but the SD cleanup marker could not be saved.");
+        return;
+    }
+
+    const bool sd_present = SD_MMC.cardType() != CARD_NONE;
+    if (sd_present && !clear_sd_config_files()) {
+        config_server.send(500, "text/plain", "NVS was cleared, but SD cleanup failed. Check the card and restart to retry cleanup.");
+        return;
+    }
+
+    String message = sd_present
+        ? "Settings cleared. Restarting..."
+        : "NVS cleared. SD cleanup is pending until the card is available. Restarting...";
+    config_server.send(200, "text/plain", message);
+    config_server.client().flush();
+    delay(300);
+    Serial.println("[CONFIG RESET] Reset complete; restarting");
+    ESP.restart();
 }
 
 
@@ -3455,6 +3596,7 @@ void setup_network() {
     config_server.on("/assets/upload", HTTP_POST, handle_assets_upload_post, handle_assets_upload);
     config_server.on("/assets/delete", HTTP_POST, handle_assets_delete);
     config_server.on("/network", handle_network_page);
+    config_server.on("/factory-reset", HTTP_POST, handle_factory_reset);
     config_server.on("/nmea0183-status", HTTP_GET, []() {
         config_server.send(200, "application/json", nmea0183::status_json());
     });
