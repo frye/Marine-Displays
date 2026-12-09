@@ -34,6 +34,10 @@ on:
         description: Source branch or commit to build (build-only runs)
         type: string
         required: false
+      apply_ais_vector_gist:
+        description: Apply the AIS movement-vector patch from the supplied gist
+        type: boolean
+        default: false
 
 permissions:
   contents: write   # attach .bin files to releases
@@ -64,6 +68,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.build_only && inputs.source_ref || github.sha }}
+      - name: Apply AIS movement-vector gist
+        if: github.event_name == 'workflow_dispatch' && inputs.build_only && inputs.apply_ais_vector_gist
+        run: |
+          curl --fail --location --silent --show-error --max-filesize 1048576 \
+            https://gist.githubusercontent.com/octobooth-19/3308daefea53a34f5eded4cbd48fa71b/raw/ \
+            --output /tmp/ais-movement-vectors.patch
+          git apply --check /tmp/ais-movement-vectors.patch
+          git apply /tmp/ais-movement-vectors.patch
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
