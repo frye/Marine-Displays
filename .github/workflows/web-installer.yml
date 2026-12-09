@@ -30,6 +30,10 @@ on:
         description: Build firmware artifacts without publishing a release or website
         type: boolean
         default: false
+      source_ref:
+        description: Source branch or commit to build (build-only runs)
+        type: string
+        required: false
 
 permissions:
   contents: write   # attach .bin files to releases
@@ -58,6 +62,8 @@ jobs:
           - { dir: ESP32-S3_RLCD_4.2_Display,            env: waveshare_rlcd,     out: marine-display-rlcd-42,     ota: true }
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.build_only && inputs.source_ref || github.sha }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
