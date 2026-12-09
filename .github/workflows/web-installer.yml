@@ -6,6 +6,7 @@
 #   Beta release:    push tag vX.Y.Z-beta.N  -> pre-release; installer's Beta
 #                    section only. Stable buttons keep the latest stable.
 #   docs/ change on main, or manual run      -> republish the page only
+#   manual run with build_only               -> build downloadable artifacts only
 #
 # The page itself always comes from main, and its firmware always comes from
 # the releases, so a beta can never replace the stable install.
@@ -24,6 +25,11 @@ on:
     branches: [main]
     paths: ['docs/**']
   workflow_dispatch:
+    inputs:
+      build_only:
+        description: Build firmware artifacts without publishing a release or website
+        type: boolean
+        default: false
 
 permissions:
   contents: write   # attach .bin files to releases
@@ -37,7 +43,7 @@ concurrency:
 
 jobs:
   build:
-    if: github.ref_type == 'tag'
+    if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.build_only)
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -94,7 +100,7 @@ jobs:
         run: gh workflow run web-installer.yml --ref main
 
   publish:
-    if: github.ref_type != 'tag'
+    if: github.ref_type != 'tag' && !(github.event_name == 'workflow_dispatch' && inputs.build_only)
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
