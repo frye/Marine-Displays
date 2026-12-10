@@ -1542,7 +1542,14 @@ void handle_save_needles() {
 // ---------------------------------------------------------------------------
 // Checks each upload is an app update for this display (see ota_guard.h)
 static OtaGuard ota_guard;
-static OtaDisplay ota_display;
+static void ota_backlight(bool on) {
+    extern void Set_Backlight(uint8_t);
+    Set_Backlight(on ? (LCD_Backlight ? LCD_Backlight : 50) : 0);
+}
+LV_FONT_DECLARE(inter_24);
+LV_FONT_DECLARE(inter_48);
+static OtaDisplay ota_display({&inter_24, &inter_48, lv_color_black(), lv_color_white(), 30},
+                              nullptr, nullptr, ota_backlight);
 static bool ota_display_ready = false;
 
 bool firmware_upgrade_in_progress() { return ota_display.busy(); }
@@ -1560,6 +1567,7 @@ void handle_ota_upload() {
         ota_guard.begin();
         ota_display_ready = ota_display.begin();
         if (!ota_display_ready) return;
+        ota_display.blank();
         // UPDATE_SIZE_UNKNOWN lets the Update library size from the partition table
         if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
             Update.printError(Serial);
