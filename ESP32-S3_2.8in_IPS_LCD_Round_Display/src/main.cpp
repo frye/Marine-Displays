@@ -555,6 +555,7 @@ void setup() {
 
 void loop() {
     config_server.handleClient();
+    if (firmware_upgrade_in_progress()) { delay(10); return; }
     // Use Signal K data instead of demo animation
     static int16_t needle_angle = 0;
     static int16_t lower_needle_angle = 0;

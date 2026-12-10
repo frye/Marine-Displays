@@ -69,6 +69,7 @@ void setup() {
 void loop() {
     // Handle web server requests
     config_server.handleClient();
+    if (firmware_upgrade_in_progress()) { vTaskDelay(pdMS_TO_TICKS(10)); return; }
 
     // Update display with latest SignalK values (~1Hz)
     static unsigned long last_update = 0;

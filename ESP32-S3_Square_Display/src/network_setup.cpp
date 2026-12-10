@@ -4,6 +4,7 @@
 #include "version.h"
 #include "ota_guard.h"
 #include "ota_check.h"
+#include "shared/ota_display.h"
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WebServer.h>
@@ -218,6 +219,7 @@ void handle_assets_upload_post();
 void handle_assets_delete();
 // OTA firmware update handlers
 void handle_ota_page();
+static void handle_ota_prepare();
 void handle_ota_upload();
 void handle_ota_post();
 // Hot-update helper (apply backgrounds/icons at runtime)
@@ -2811,6 +2813,7 @@ void setup_network() {
     config_server.on("/set-screen", handle_set_screen);
     config_server.on("/nvs_test", HTTP_GET, handle_nvs_test);
     config_server.on("/update", HTTP_GET,  handle_ota_page);
+    config_server.on("/update/prepare", HTTP_POST, handle_ota_prepare);
     config_server.on("/update", HTTP_POST, handle_ota_post, handle_ota_upload);
     config_server.begin();
     Serial.println("[WebServer] Configuration web UI started on port 80");
@@ -3279,17 +3282,37 @@ void handle_assets_delete() {
 // ---------------------------------------------------------------------------
 // Checks each upload is an app update for this display (see ota_guard.h)
 static OtaGuard ota_guard;
+static OtaDisplay ota_display;
+static bool ota_display_ready = false;
+
+bool firmware_upgrade_in_progress() { return ota_display.busy(); }
+
+static void handle_ota_prepare() {
+    bool ready = ota_display.begin();
+    if (ready) {
+        extern bool g_screen_is_off;
+        extern uint32_t g_last_activity_ms;
+        g_screen_is_off = false;
+        g_last_activity_ms = millis();
+        Set_Backlight(LCD_Backlight ? LCD_Backlight : 50);
+    }
+    config_server.send(ready ? 200 : 503, "text/plain", ready ? "Ready" : "Display unavailable");
+}
 
 void handle_ota_upload() {
     HTTPUpload& upload = config_server.upload();
     if (upload.status == UPLOAD_FILE_START) {
         Serial.printf("[OTA] Start: %s\n", upload.filename.c_str());
         ota_guard.begin();
+        ota_display_ready = ota_display.begin();
+        if (!ota_display_ready) return;
         // UPDATE_SIZE_UNKNOWN lets the Update library size from the partition table
         if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
             Update.printError(Serial);
         }
     } else if (upload.status == UPLOAD_FILE_WRITE) {
+        if (!ota_display_ready) return;
+        ota_display.keep_alive();
         esp_task_wdt_reset();
         if (!ota_guard.feed(upload.buf, upload.currentSize)) {
             // Wrong kind of file: stop here, nothing more is written.
@@ -3303,6 +3326,7 @@ void handle_ota_upload() {
             Update.printError(Serial);
         }
     } else if (upload.status == UPLOAD_FILE_END) {
+        if (!ota_display_ready) return;
         esp_task_wdt_reset();   // end() verifies hash — can take a moment
         if (!ota_guard.finish()) {
             Serial.printf("[OTA] Rejected: %s\n", ota_guard.message());
@@ -3313,12 +3337,17 @@ void handle_ota_upload() {
         } else {
             Update.printError(Serial);
         }
+    } else if (upload.status == UPLOAD_FILE_ABORTED) {
+        ota_display_ready = false;
+        if (Update.isRunning()) Update.abort();
+        ota_display.finish();
     }
 }
 
 void handle_ota_post() {
-    const char* rejected = ota_guard.message();
+    const char* rejected = ota_display_ready ? ota_guard.message() : "Firmware upload was not started or was cancelled.";
     bool ok = !rejected && !Update.hasError();
+    if (!ok) ota_display.finish();
     String html = "<!DOCTYPE html><html><head>";
     html += "<meta charset='UTF-8'>";
     if (ok) html += "<meta http-equiv='refresh' content='20;url=/'>";
@@ -3378,13 +3407,12 @@ void handle_ota_page() {
     html += "<p style='font-size:0.85em;color:#888'>" + String(info) + "</p>";
     html += ota_check_html("square", FW_VERSION);
     html += "<h3>Or upload a file</h3>";
-    html += "<form method='POST' action='/update' enctype='multipart/form-data'>";
+    html += "<form method='POST' action='/update' enctype='multipart/form-data' onsubmit='return uploadFirmware(this,event)'>";
     html += "<p>Select the <b>update file</b> for this display, named <code>ota-marine-display-....bin</code>, "
             "from the <a href='https://github.com/Boatingwiththebaileys/Marine-Displays/releases' target='_blank'>GitHub releases</a>. "
             "The installer files (<code>marine-display-....bin</code> without <code>ota-</code>) won't work here.</p>";
     html += "<input type='file' name='firmware' accept='.bin' required style='margin-bottom:12px'><br>";
-    html += "<input type='submit' value='Upload &amp; Flash' "
-            "onclick=\"this.disabled=true;this.value='Flashing&hellip;';this.form.submit()\">";
+    html += "<input type='submit' value='Upload &amp; Flash'>";
     html += "</form>";
     html += "<p style='margin-top:20px'><a href='/'>&#8592; Back</a></p>";
     html += "</div></body></html>";

@@ -20,6 +20,7 @@ void set_auto_scroll_interval(uint16_t sec);
 
 // Initialize network (WiFi + WebServer) with web UI for configuration
 void setup_network();
+bool firmware_upgrade_in_progress();
 
 // Check if WiFi is connected
 bool is_wifi_connected();
