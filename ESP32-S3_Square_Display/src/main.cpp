@@ -1355,6 +1355,7 @@ void loop() {
     {   // Log any web request that holds up the display for over a second
         uint32_t t0 = millis();
         config_server.handleClient();
+        if (firmware_upgrade_in_progress()) { delay(10); return; }
         uint32_t d = millis() - t0;
         if (d > 1000) Serial.printf("[WEB] slow request: %u ms, %s %s\n", (unsigned)d,
                                     config_server.method() == HTTP_POST ? "POST" : "GET", config_server.uri().c_str());

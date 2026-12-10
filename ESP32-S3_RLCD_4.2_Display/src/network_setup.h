@@ -9,6 +9,7 @@ extern WebServer config_server;
 
 // Initialize network (WiFi + WebServer) with web UI for configuration
 void setup_network();
+bool firmware_upgrade_in_progress();
 
 // Load persisted preferences from NVS
 void load_preferences();

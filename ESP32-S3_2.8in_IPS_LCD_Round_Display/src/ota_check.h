@@ -13,10 +13,12 @@
 // The same file is used by every display project; only the board key differs.
 
 #include <Arduino.h>
+#include "shared/ota_upload_script.h"
 
 static String ota_check_html(const char* board_key, const char* current_version) {
     String h;
     h.reserve(4200);
+    h += OTA_UPLOAD_SCRIPT;
     h += F("<div id='updbox' style='border:1px solid #ccc;border-radius:6px;padding:10px 12px;margin:12px 0'>"
            "<h3 style='margin:0 0 6px'>Check for updates</h3>"
            "<p id='updst' style='margin:4px 0'>Checking the installer site&hellip;</p>"
@@ -57,6 +59,7 @@ static String ota_check_html(const char* board_key, const char* current_version)
                 "understand settings saved by newer versions, so check your screens and settings afterwards.':'')))return;"
             "busy=true;st.textContent='Downloading '+r.ver+'\\u2026';"
             "fetch(r.url,{cache:'no-store'}).then(function(x){if(!x.ok)throw 0;return x.blob();})"
+            ".then(function(blob){return prepareFirmwareUpdate().then(function(){return blob;});})"
             ".then(function(blob){st.textContent='Sending to the display\\u2026 keep this page open.';"
                 "prog.style.display='block';var fd=new FormData();fd.append('firmware',blob,'app.bin');"
                 "var q=new XMLHttpRequest();q.open('POST','/update');"
@@ -68,8 +71,8 @@ static String ota_check_html(const char* board_key, const char* current_version)
                 "q.onerror=function(){busy=false;st.textContent='Lost contact with the display while sending. "
                     "Check it is still on, then try again.';};"
                 "q.send(fd);})"
-            ".catch(function(){busy=false;st.textContent='Could not download '+r.ver+'. "
-                "Check this phone or computer has internet, then try again.';});}"
+            ".catch(function(){busy=false;st.textContent='Could not download or prepare '+r.ver+'. "
+                "Check internet access and the connection to the display, then try again.';});}"
         "Promise.all([man('stable'),man('beta')]).then(function(rs){"
             "rs=rs.filter(function(r){return r;});"
             "if(!rs.length){st.textContent='Can\\u2019t reach the installer site. This phone or computer "

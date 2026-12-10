@@ -24,6 +24,7 @@ void set_auto_scroll_interval(uint16_t sec);
 
 // Initialize network (WiFi + WebServer) with web UI for configuration
 void setup_network();
+bool firmware_upgrade_in_progress();
 void wifi_keepalive();   // call from loop(): rejoins WiFi if a working connection drops
 
 // Set this flag from any context to request apply_all_screen_visuals() be called

@@ -1,0 +1,8 @@
+#pragma once
+#include <cstdint>
+
+inline uint32_t now_ms = 0;
+inline uint32_t millis() { return now_ms; }
+inline struct {
+    void println(const char*) {}
+} Serial;
