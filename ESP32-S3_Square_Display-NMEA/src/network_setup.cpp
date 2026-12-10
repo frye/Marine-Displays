@@ -379,7 +379,7 @@ static const N2kField n2k_all_fields[] = {
     // Depth
     N2K_WATER_DEPTH, N2K_DEPTH_BELOW_KEEL, N2K_DEPTH_OFFSET,
     // Wind
-    N2K_WIND_SPEED_APPARENT, N2K_WIND_ANGLE_APPARENT,
+    N2K_WIND_SPEED_APPARENT, N2K_WIND_ANGLE_APPARENT, N2K_WIND_DIRECTION_APPARENT,
     N2K_WIND_SPEED_TRUE, N2K_WIND_ANGLE_TRUE, N2K_WIND_DIRECTION_TRUE, N2K_CURRENT_SET, N2K_CURRENT_DRIFT,
     // Environment
     N2K_TEMPERATURE, N2K_SEA_TEMPERATURE, N2K_TEMPERATURE_SET,
@@ -404,6 +404,40 @@ static const N2kField n2k_all_fields[] = {
     N2K_GNSS_DATETIME, N2K_SYSTEM_TIME,
 };
 static const int n2k_all_fields_count = sizeof(n2k_all_fields) / sizeof(n2k_all_fields[0]);
+
+static bool n2k_in_all_fields(N2kField f) {
+    for (int i = 0; i < n2k_all_fields_count; ++i)
+        if (n2k_all_fields[i] == f) return true;
+    return false;
+}
+
+static String json_escape(const String& in);
+
+// Dropdown text for a field. With NMEA 0183 input the PGN tag is replaced by
+// whether a sentence can supply it.
+static String n2k_dropdown_label(N2kField f) {
+    String label = n2k_field_label(f);
+    if (!nmea0183::enabled()) return label;
+    int bracket = label.lastIndexOf(" [");
+    if (bracket > 0) label = label.substring(0, bracket);
+    bool supported = f == N2K_GNSS_DATETIME || f == N2K_SYSTEM_TIME ||
+                     f == N2K_TEMPERATURE || f == N2K_BAROMETRIC_PRESSURE ||
+                     f == N2K_MAGNETIC_VARIATION_HDG || f == N2K_WIND_DIRECTION_APPARENT;
+    for (size_t j = 0; j < static_cast<size_t>(nmea0183::Field::Count); ++j) {
+        if (nmea0183::mapping(static_cast<nmea0183::Field>(j)).n2k == f) supported = true;
+    }
+    label += supported ? " (NMEA0183)" : " (unavailable via NMEA0183)";
+    return label;
+}
+
+// One [id,"label"] entry of the JS N2K_F array.
+static void n2k_append_opt(String& out, N2kField f, bool& first) {
+    if (!first) out += ',';
+    first = false;
+    out += '['; out += (int)f; out += ",\"";
+    out += json_escape(n2k_dropdown_label(f));
+    out += "\"]";
+}
 
 // Build an HTML <select> for an N2K field, appending directly to `out`
 // (which should be the PSRAM-backed html buffer).  This avoids allocating
@@ -1047,6 +1081,11 @@ void handle_gauges_page() {
     html += "<span id='testModeLabel' style='font-weight:bold;color:";
     html += (test_mode ? "#388e3c;'>TEST MODE ON" : "#b71c1c;'>TEST MODE OFF");
     html += "</span></div>";
+
+    // Detected fields: count, undecoded PGNs, and a way to start the list over
+    html += "<div style='margin-bottom:16px;text-align:center;font-size:0.9em;'>";
+    html += "<button type='button' onclick='n2kClear()' style='padding:4px 10px;'>Clear detected sources</button>";
+    html += "<div id='n2kInfo' style='color:#666;margin-top:4px;'></div></div>";
     // Form wrapper — screen content is injected inside via AJAX
     html += "<form id='calibrationForm' method='POST' action='/save-gauges' accept-charset='utf-8'>";
     html += "<input type='hidden' name='save_screen' id='save_screen' value='0'>";
@@ -1079,31 +1118,28 @@ void handle_gauges_page() {
     html += "var currentTab=-1;\n";
 
     // ── N2K dropdown options — built once here, applied by populateN2kSelects() ──
-    // Fragments now emit empty <select class="n2k-sel" data-val="..."> elements.
-    // populateN2kSelects() fills them after each fragment is injected into the DOM,
-    // eliminating 3-12 KB of repeated <option> markup from every fragment response.
-    // Fields the display has heard on the network (from /n2k-sources) are listed
-    // first under "On your network"; the rest stay below under "Not heard yet",
-    // so a screen can still be set up before the display is on the boat.
+    // Fragments emit empty <select class="n2k-sel" data-val="..."> elements and
+    // populateN2kSelects() fills them from N2K_F after each fragment is
+    // injected, so the <option> markup isn't repeated in every fragment.
+    // Fields the display has heard are listed first under "On your network";
+    // the rest stay below under "Not heard yet", so a screen can still be set
+    // up before the display is on the boat. "Heard" is what /n2k-sources has
+    // heard since boot plus the fields saved in flash (/n2k-seen), which also
+    // come from the WiFi gateway and NMEA0183 and survive a reboot.
     html += "var N2K_F=[";
-    for (int i = 0; i < n2k_all_fields_count; ++i) {
-        N2kField f = n2k_all_fields[i];
-        String label = n2k_field_label(f);
-        if (nmea0183::enabled()) {
-            int bracket = label.lastIndexOf(" [");
-            if (bracket > 0) label = label.substring(0, bracket);
-            bool supported = f == N2K_GNSS_DATETIME || f == N2K_SYSTEM_TIME ||
-                             f == N2K_TEMPERATURE || f == N2K_BAROMETRIC_PRESSURE ||
-                             f == N2K_MAGNETIC_VARIATION_HDG;
-            for (size_t j = 0; j < static_cast<size_t>(nmea0183::Field::Count); ++j) {
-                if (nmea0183::mapping(static_cast<nmea0183::Field>(j)).n2k == f) supported = true;
-            }
-            label += supported ? " (NMEA0183)" : " (unavailable via NMEA0183)";
+    {
+        bool firstOpt = true;
+        for (int i = 0; i < n2k_all_fields_count; ++i) n2k_append_opt(html, n2k_all_fields[i], firstOpt);
+        // Anything detected that the fixed list lacks (a new enum nobody added to it)
+        for (int i = 1; i < (int)N2K_FIELD_COUNT; ++i) {
+            N2kField f = (N2kField)i;
+            if (n2k_field_seen(f) && !n2k_in_all_fields(f) && strcmp(n2k_field_label(f), "None") != 0)
+                n2k_append_opt(html, f, firstOpt);
         }
-        if (i) html += ",";
-        html += "["; html += (int)f; html += ",\""; html += label; html += "\"]";
     }
     html += "];\n";
+    // Detected fields and undecoded PGNs: {"seen":[ids],"unsup":[[pgn,count],...]}
+    html += "var N2K_INIT="; html += n2k_seen_json(); html += ";\n";
     html += "function n2kOpts(heard){\n";
     html += "  var on='',off='';\n";
     html += "  var non=0,noff=0;\n";
@@ -1114,8 +1150,8 @@ void handle_gauges_page() {
     html += "}\n";
     html += "var N2K_OPTS_HTML=n2kOpts(null);\n";
     // Line under each dropdown: green if the chosen field is on the network,
-    // amber if not. Hidden until the heard list has arrived.
-    html += "var N2K_HEARD=null;\n";
+    // amber if not. Hidden until something has been heard.
+    html += "var N2K_HEARD=null,N2K_SEEN={},N2K_LIVE={};\n";
     html += "function n2kHint(sel){\n";
     html += "  var t=document.getElementById(sel.id.replace(/_s$/,'_t'))||sel;\n";
     html += "  var h=t.nextElementSibling;\n";
@@ -1133,33 +1169,71 @@ void handle_gauges_page() {
     html += "  var sels=root.querySelectorAll('.n2k-sel');\n";
     html += "  for(var i=0;i<sels.length;i++){var v=sels[i].value;if(!sels[i].options.length)continue;sels[i].innerHTML=N2K_OPTS_HTML;sels[i].value=v;n2kHint(sels[i]);}\n";
     html += "}\n";
+    // Heard = live list ∪ saved list; regroup only when that changes
+    html += "var n2kHeardKey='';\n";
+    html += "function n2kApplyHeard(){\n";
+    html += "  var m={},ids=[];\n";
+    html += "  for(var k in N2K_SEEN)if(!m[k]){m[k]=1;ids.push(+k);}\n";
+    html += "  for(var k in N2K_LIVE)if(!m[k]){m[k]=1;ids.push(+k);}\n";
+    html += "  var key=ids.sort(function(a,b){return a-b;}).join(',');\n";
+    html += "  if(key===n2kHeardKey)return;\n";
+    html += "  n2kHeardKey=key;\n";
+    html += "  N2K_HEARD=ids.length?m:null;N2K_OPTS_HTML=n2kOpts(N2K_HEARD);\n";
+    html += "  regroupN2k(document);\n";
+    html += "  if(typeof tabNodes!=='undefined')for(var t in tabNodes)regroupN2k(tabNodes[t]);\n";
+    html += "}\n";
+    html += "function n2kSetSeen(d){\n";
+    html += "  var seen={},n=0;\n";
+    html += "  for(var i=0;i<d.seen.length;i++){seen[d.seen[i]]=1;n++;}\n";
+    html += "  N2K_SEEN=seen;\n";
+    html += "  var u=d.unsup.slice().sort(function(a,b){return b[1]-a[1];}).slice(0,6);\n";
+    html += "  var t=n+(n===1?' field':' fields')+' detected';\n";
+    html += "  if(u.length)t+='; undecoded PGNs: '+u.map(function(x){return x[0]+' x'+x[1];}).join(', ');\n";
+    html += "  var el=document.getElementById('n2kInfo');\n";
+    html += "  if(el)el.textContent=t;\n";
+    html += "  n2kApplyHeard();\n";
+    html += "}\n";
     // Asked for once the page has settled (the server handles one request at
     // a time and drops some while the page is loading), retried if dropped.
     html += "function loadHeard(n){\n";
     html += "  fetch('/n2k-sources').then(function(r){return r.json();}).then(function(d){\n";
-    html += "    if(!d.length)return;\n";
     html += "    var m={};for(var i=0;i<d.length;i++)m[d[i].f]=1;\n";
-    html += "    N2K_HEARD=m;N2K_OPTS_HTML=n2kOpts(m);\n";
-    html += "    regroupN2k(document);\n";
-    html += "    for(var k in tabNodes)regroupN2k(tabNodes[k]);\n";
+    html += "    N2K_LIVE=m;n2kApplyHeard();\n";
     html += "  }).catch(function(){if(n<5)setTimeout(function(){loadHeard(n+1);},1500);});\n";
     html += "}\n";
     html += "setTimeout(function(){loadHeard(0);},1500);\n";
+    // Re-read the saved list. Throttled to once per 5 s unless forced.
+    html += "var n2kLast=Date.now();\n";
+    html += "function n2kRefresh(force){\n";
+    html += "  var now=Date.now();\n";
+    html += "  if(!force&&now-n2kLast<5000)return;\n";
+    html += "  n2kLast=now;\n";
+    html += "  fetch('/n2k-seen').then(function(r){return r.json();}).then(n2kSetSeen).catch(function(){});\n";
+    html += "}\n";
+    html += "function n2kClear(){\n";
+    html += "  if(!confirm('Forget all detected fields? They will reappear as the device receives data again. Fields in use stay selectable.'))return;\n";
+    html += "  fetch('/n2k-seen-clear',{method:'POST'}).then(function(){N2K_LIVE={};n2kRefresh(true);setTimeout(function(){loadHeard(0);},1500);}).catch(function(){});\n";
+    html += "}\n";
 
     // Populate all .n2k-sel selects within a given DOM root element.
-    // Reads the data-val attribute to set the correct initial selection,
-    // and handles the custom-path case (no matching enum value found).
+    // The current value is read from the hidden input, so re-populating keeps
+    // unsaved edits; data-val is only the initial value. A value that is not
+    // an option (a raw path) selects "Custom path...". A visible text box means
+    // Custom is being edited: it stays selected, even while the box is empty.
     html += "function populateN2kSelects(root){\n";
     html += "  var sels=(root||document).querySelectorAll('.n2k-sel');\n";
     html += "  for(var i=0;i<sels.length;i++){\n";
     html += "    var sel=sels[i];\n";
-    html += "    sel.innerHTML=N2K_OPTS_HTML;\n";
-    html += "    var val=sel.getAttribute('data-val')||'0';\n";
-    html += "    var found=false;\n";
-    html += "    for(var j=0;j<sel.options.length;j++){if(sel.options[j].value===val){sel.selectedIndex=j;found=true;break;}}\n";
     html += "    var hid=document.getElementById(sel.id.replace(/_s$/,'_v'));\n";
     html += "    var txt=document.getElementById(sel.id.replace(/_s$/,'_t'));\n";
-    html += "    if(!found&&val!=='0'&&val!==''){\n";
+    html += "    var custom=!!(txt&&txt.style.display!=='none');\n";
+    html += "    var val=custom?txt.value:(hid?hid.value:(sel.getAttribute('data-val')||'0'));\n";
+    html += "    sel.innerHTML=N2K_OPTS_HTML;\n";
+    html += "    var found=false;\n";
+    html += "    for(var j=0;!custom&&j<sel.options.length;j++){if(sel.options[j].value===val){sel.selectedIndex=j;found=true;break;}}\n";
+    html += "    if(custom){\n";
+    html += "      sel.value='__custom__';\n";
+    html += "    }else if(!found&&val!=='0'&&val!==''){\n";
     html += "      sel.value='__custom__';\n";
     html += "      if(txt){txt.style.display='inline-block';txt.value=val;}\n";
     html += "      if(hid)hid.value=val;\n";
@@ -1167,6 +1241,7 @@ void handle_gauges_page() {
     html += "    n2kHint(sel);\n";
     html += "  }\n";
     html += "}\n";
+    html += "n2kSetSeen(N2K_INIT);\n";
 
     // ── preload generation counter — incremented on every deliberate tab click ──
     // Causes any in-flight background preload loop to abort, so the user's
@@ -1186,6 +1261,7 @@ void handle_gauges_page() {
     // Always switch the physical display, even when fragment is cached
     html += "  fetch('/gauges/switch?s='+idx).catch(function(){});\n";
     html += "  parkTab();\n";
+    html += "  n2kRefresh(false);\n";
     html += "  if(unparkTab(idx))return;\n";
     html += "  loadScreenFragment(idx,-1);\n";
     html += "}\n";
@@ -3428,6 +3504,14 @@ void setup_network() {
     config_server.on("/scan-wifi", HTTP_GET, handle_scan_wifi);
     config_server.on("/scan-wifi-results", HTTP_GET, handle_scan_wifi_results);
     config_server.on("/sources", HTTP_GET, handle_sources_page);
+    config_server.on("/n2k-seen", HTTP_GET, []() {
+        config_server.sendHeader("Cache-Control", "no-store");
+        config_server.send(200, "application/json", n2k_seen_json());
+    });
+    config_server.on("/n2k-seen-clear", HTTP_POST, []() {
+        n2k_seen_clear();
+        config_server.send(200, "application/json", "{\"ok\":true}");
+    });
     config_server.on("/n2k-sources", HTTP_GET, []() {
         config_server.send(200, "application/json", n2k_sources_json());
     });

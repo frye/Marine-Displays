@@ -184,6 +184,10 @@ enum N2kField : uint16_t {
     N2K_CURRENT_SET            = 142,
     N2K_CURRENT_DRIFT          = 143,
 
+    // Derived: apparent wind angle + true heading, north-referenced. No PGN
+    // or sentence carries it.
+    N2K_WIND_DIRECTION_APPARENT = 144,
+
     // ── Second tank / bank / engine (instance 1 of the same PGN) ────
     // Instance 0 and 2+ share the first field (lowest instance shown).
     N2K_FUEL2_LEVEL            = 150,
@@ -231,5 +235,18 @@ extern volatile int g_n2k_heading_true;
 // JSON list of the fields heard so far: which source address and instance
 // each one follows, and its value (for /n2k-sources)
 String n2k_sources_json();
+
+// ── Fields seen on the wire ──────────────────────────────────────────
+// A value has arrived for the field (any source: CAN, WiFi gateway, NMEA 0183).
+// The set is kept in NVS so the Gauges dropdown still offers those fields
+// after a reboot, until n2k_seen_clear(). /n2k-sources lists only what has
+// been heard since boot.
+bool n2k_field_seen(N2kField f);
+void n2k_seen_load();      // call once at boot, before the inputs start
+void n2k_seen_service();   // call from loop(): writes NVS once the set settles
+void n2k_seen_clear();     // forget everything seen (RAM and NVS)
+// {"seen":[ids],"unsup":[[pgn,count],...]} — "unsup" lists PGNs that arrived
+// but have no decoder (RAM only, since boot or the last clear).
+String n2k_seen_json();
 
 #endif // NMEA2000_CONFIG_H

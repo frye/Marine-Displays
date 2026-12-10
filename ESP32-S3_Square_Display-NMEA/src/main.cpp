@@ -1348,6 +1348,7 @@ void setup() {
     // Start NMEA 2000 CAN bus listener
     Serial.println("Starting NMEA 2000...");
     Serial.flush();
+    n2k_seen_load();
     if (nmea0183::enabled()) {
         if (!start_nmea0183_input()) Serial.println("[NMEA0183] Input not started; see Network status");
     } else enable_nmea2000();
@@ -1367,6 +1368,7 @@ void loop() {
     ais_display_poll();   // save an AIS range changed on the display
     config_server.handleClient();
     poll_wifi_scan();   // collect background WiFi scan results without blocking
+    n2k_seen_service(); // persist newly seen fields once they settle
 
     // Internal RAM once a minute, so logs show how close to the limit it runs
     static unsigned long last_mem_log = 0;
