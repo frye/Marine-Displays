@@ -287,11 +287,21 @@ static void ais_zoom_update(int n) {
 // + zooms in (smaller range), - zooms out (bigger range)
 static void zoom_btn_cb(lv_event_t* e) {
     lv_event_code_t code = lv_event_get_code(e);
-    if (code == LV_EVENT_PRESSED) { tap_reset_ignore_press(); return; }   // not a brightness tap
-    if (code != LV_EVENT_CLICKED) return;
     int v = (int)(intptr_t)lv_event_get_user_data(e);
     int n = v / 2, plus = v % 2;
     if (n < 0 || n >= NUM_SCREENS) return;
+    // A press right after this button's last release is contact bounce, not
+    // another step (same rule as the radar and info box touches).
+    static uint32_t last_release_ms[NUM_SCREENS][2] = {};
+    static bool press_ok[NUM_SCREENS][2] = {};
+    uint32_t now = millis();
+    if (code == LV_EVENT_PRESSED) {
+        tap_reset_ignore_press();   // not a brightness tap
+        press_ok[n][plus] = (now - last_release_ms[n][plus]) >= TAP_BOUNCE_MS;
+        return;
+    }
+    if (code == LV_EVENT_RELEASED) { last_release_ms[n][plus] = now; return; }
+    if (code != LV_EVENT_CLICKED || !press_ok[n][plus]) return;
     uint8_t idx = screen_configs[n].graph_time_range;
     uint8_t nidx = ais_range_step(idx, plus);
     if (nidx == idx) return;
