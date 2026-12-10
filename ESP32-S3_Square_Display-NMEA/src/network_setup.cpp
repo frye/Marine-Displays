@@ -24,7 +24,6 @@
 #include <SD_MMC.h>
 #include <dirent.h>
 #include <sys/stat.h>
-#include <stddef.h>
 #include <Update.h>
 #include <esp_ota_ops.h>
 #include "attitude_display.h"
@@ -357,14 +356,18 @@ static const N2kField n2k_all_fields[] = {
     N2K_ENGINE2_RPM, N2K_ENGINE2_OIL_PRESSURE, N2K_ENGINE2_OIL_TEMP,
     N2K_ENGINE2_COOLANT_TEMP, N2K_ENGINE2_ALT_VOLTAGE,
     N2K_ENGINE2_FUEL_RATE, N2K_ENGINE2_HOURS, N2K_ENGINE2_EXHAUST_TEMP,
+    N2K_ENGINE2_BOOST, N2K_ENGINE2_TILT_TRIM, N2K_ENGINE2_LOAD, N2K_ENGINE2_TORQUE,
     // Transmission
     N2K_TRANS_GEAR, N2K_TRANS_OIL_PRESSURE, N2K_TRANS_OIL_TEMP,
+    N2K_TRANS2_GEAR, N2K_TRANS2_OIL_PRESSURE, N2K_TRANS2_OIL_TEMP,
     // Trip
-    N2K_TRIP_FUEL_USED, N2K_FUEL_RATE_AVG, N2K_FUEL_RATE_ECONOMY,
+    N2K_TRIP_FUEL_USED, N2K_FUEL_RATE_AVG, N2K_FUEL_RATE_ECONOMY, N2K_TRIP2_FUEL_USED,
     // Fluid levels
     N2K_FUEL_LEVEL, N2K_FRESHWATER_LEVEL, N2K_WASTEWATER_LEVEL,
     N2K_OIL_LEVEL, N2K_BLACKWATER_LEVEL, N2K_LIVEWELL_LEVEL,
     N2K_FUEL_CAPACITY, N2K_FRESHWATER_CAPACITY,
+    N2K_FUEL2_LEVEL, N2K_FRESHWATER2_LEVEL, N2K_WASTEWATER2_LEVEL, N2K_BLACKWATER2_LEVEL,
+    N2K_FUEL2_CAPACITY, N2K_FRESHWATER2_CAPACITY,
     // Navigation
     N2K_HEADING, N2K_MAGNETIC_DEVIATION, N2K_MAGNETIC_VARIATION_HDG,
     N2K_RATE_OF_TURN, N2K_MAGNETIC_VARIATION,
@@ -393,31 +396,14 @@ static const N2kField n2k_all_fields[] = {
     N2K_RUDDER_POSITION, N2K_TRIM_TAB_PORT, N2K_TRIM_TAB_STBD,
     // Battery / Electrical
     N2K_BATTERY_VOLTAGE, N2K_BATTERY_CURRENT, N2K_BATTERY_TEMPERATURE,
-    N2K_BATTERY2_VOLTAGE, N2K_BATTERY2_CURRENT,
     N2K_BATTERY_SOC, N2K_BATTERY_TIME_REMAIN,
+    N2K_BATTERY2_VOLTAGE, N2K_BATTERY2_CURRENT, N2K_BATTERY2_TEMPERATURE,
+    N2K_BATTERY2_SOC, N2K_BATTERY2_TIME_REMAIN,
     N2K_DC_SOURCE_VOLTAGE, N2K_DC_SOURCE_CURRENT,
     // Time
     N2K_GNSS_DATETIME, N2K_SYSTEM_TIME,
 };
 static const int n2k_all_fields_count = sizeof(n2k_all_fields) / sizeof(n2k_all_fields[0]);
-
-// Always offered in the dropdown, even before anything has been received:
-// the essentials for a typical boat, so they can be set up on a bench.
-static const N2kField n2k_min_fields[] = {
-    N2K_LATITUDE, N2K_LONGITUDE, N2K_GNSS_DATETIME, N2K_SYSTEM_TIME,
-    N2K_SOG, N2K_COG, N2K_HEADING, N2K_SPEED_WATER,
-    N2K_WATER_DEPTH, N2K_SEA_TEMPERATURE,
-    N2K_BATTERY_VOLTAGE, N2K_ENGINE_RPM,
-    N2K_FUEL_LEVEL, N2K_FRESHWATER_LEVEL, N2K_WASTEWATER_LEVEL, N2K_BLACKWATER_LEVEL,
-    N2K_WIND_DIRECTION_TRUE, N2K_WIND_ANGLE_TRUE, N2K_WIND_SPEED_TRUE,
-    N2K_WIND_DIRECTION_APPARENT, N2K_WIND_ANGLE_APPARENT, N2K_WIND_SPEED_APPARENT,
-};
-
-static bool n2k_in_min_fields(N2kField f) {
-    for (size_t i = 0; i < sizeof(n2k_min_fields) / sizeof(n2k_min_fields[0]); ++i)
-        if (n2k_min_fields[i] == f) return true;
-    return false;
-}
 
 static bool n2k_in_all_fields(N2kField f) {
     for (int i = 0; i < n2k_all_fields_count; ++i)
@@ -444,13 +430,13 @@ static String n2k_dropdown_label(N2kField f) {
     return label;
 }
 
-// One [id,"label",essential] entry of the JS N2K_OPTS array.
+// One [id,"label"] entry of the JS N2K_F array.
 static void n2k_append_opt(String& out, N2kField f, bool& first) {
     if (!first) out += ',';
     first = false;
     out += '['; out += (int)f; out += ",\"";
     out += json_escape(n2k_dropdown_label(f));
-    out += "\","; out += (n2k_in_min_fields(f) ? '1' : '0'); out += ']';
+    out += "\"]";
 }
 
 // Build an HTML <select> for an N2K field, appending directly to `out`
@@ -564,65 +550,9 @@ extern uint8_t LCD_Backlight;
 extern "C" int ui_get_current_screen(void);
 extern "C" void ui_set_screen(int screen_num);
 
-bool save_ais_range(int screen_idx, uint8_t range) {
-    if (screen_idx < 0 || screen_idx >= NUM_SCREENS ||
-        screen_configs[screen_idx].display_type != DISPLAY_TYPE_AIS ||
-        range >= sizeof(ais_range_presets) / sizeof(ais_range_presets[0])) {
-        Serial.println("[AIS] Invalid range save request");
-        return false;
-    }
-    ScreenConfig& config = screen_configs[screen_idx];
-    const uint8_t previous = config.graph_time_range;
-    if (previous == range) return true;
-    config.graph_time_range = range;
-    bool saved = false;
-    if (SD_MMC.cardType() != CARD_NONE) {
-        const char* path = "/config/screens.bin";
-        const bool exists = SD_MMC.exists(path);
-        if (SD_MMC.exists("/config") || SD_MMC.mkdir("/config")) {
-            File file = SD_MMC.open(path, exists ? "r+" : FILE_WRITE);
-            if (file) {
-                const size_t total = sizeof(ScreenConfig) * NUM_SCREENS;
-                if (exists) {
-                    // SD overrides NVS on load. Patch only the range byte so
-                    // other screens and settings in the canonical file stay intact.
-                    const size_t offset = screen_idx * sizeof(ScreenConfig)
-                                        + offsetof(ScreenConfig, graph_time_range);
-                    saved = file.size() == total && file.seek(offset)
-                         && file.write(&range, sizeof(range)) == sizeof(range);
-                } else {
-                    saved = file.write((const uint8_t*)screen_configs, total) == total;
-                }
-                file.flush();
-                file.close();
-                if (saved) {
-                    File check = SD_MMC.open(path, FILE_READ);
-                    const size_t offset = screen_idx * sizeof(ScreenConfig)
-                                        + offsetof(ScreenConfig, graph_time_range);
-                    saved = check && check.size() == total && check.seek(offset)
-                         && check.read() == range;
-                    check.close();
-                }
-                if (!saved && !exists) SD_MMC.remove(path);
-            }
-        }
-    } else {
-        nvs_handle_t handle;
-        esp_err_t err = nvs_open(PREF_NAMESPACE, NVS_READWRITE, &handle);
-        if (err == ESP_OK) {
-            char key[16];
-            snprintf(key, sizeof(key), "screen%d", screen_idx);
-            err = nvs_set_blob(handle, key, &config, sizeof(config));
-            if (err == ESP_OK) err = nvs_commit(handle);
-            nvs_close(handle);
-        }
-        saved = err == ESP_OK;
-    }
-    if (!saved) {
-        config.graph_time_range = previous;
-        Serial.printf("[AIS] Range save failed on screen %d; range unchanged\n", screen_idx + 1);
-    }
-    return saved;
+// AIS screens: vessel names on the plot (see AIS_SHOW_NAMES_BIT)
+bool ais_show_names(int screen) {
+    return screen >= 0 && screen < NUM_SCREENS && ais_show_names_cfg(&screen_configs[screen]);
 }
 
 void save_preferences(bool skip_screen_blobs = false) {
@@ -1157,12 +1087,10 @@ void handle_gauges_page() {
     html += (test_mode ? "#388e3c;'>TEST MODE ON" : "#b71c1c;'>TEST MODE OFF");
     html += "</span></div>";
 
-    // Which fields the dropdowns list: detected + essential, or everything
+    // Detected fields: count, undecoded PGNs, and a way to start the list over
     html += "<div style='margin-bottom:16px;text-align:center;font-size:0.9em;'>";
-    html += "<label><input type='checkbox' id='n2kAll' onchange='n2kToggleAll(this.checked)'> Show all fields</label> ";
-    html += "<button type='button' onclick='n2kClear()' style='margin-left:8px;padding:4px 10px;'>Clear detected sources</button>";
+    html += "<button type='button' onclick='n2kClear()' style='padding:4px 10px;'>Clear detected sources</button>";
     html += "<div id='n2kInfo' style='color:#666;margin-top:4px;'></div></div>";
-
     // Form wrapper — screen content is injected inside via AJAX
     html += "<form id='calibrationForm' method='POST' action='/save-gauges' accept-charset='utf-8'>";
     html += "<input type='hidden' name='save_screen' id='save_screen' value='0'>";
@@ -1196,12 +1124,14 @@ void handle_gauges_page() {
 
     // ── N2K dropdown options — built once here, applied by populateN2kSelects() ──
     // Fragments emit empty <select class="n2k-sel" data-val="..."> elements and
-    // populateN2kSelects() fills them from N2K_OPTS after each fragment is
+    // populateN2kSelects() fills them from N2K_F after each fragment is
     // injected, so the <option> markup isn't repeated in every fragment.
-    // N2K_OPTS rows are [id,"label",essential]. An option is listed when it is
-    // essential, detected on the wire (N2K_SEEN), the current selection, or
-    // "Show all fields" is ticked.
-    html += "var N2K_OPTS=[";
+    // Fields the display has heard are listed first under "On your network";
+    // the rest stay below under "Not heard yet", so a screen can still be set
+    // up before the display is on the boat. "Heard" is what /n2k-sources has
+    // heard since boot plus the fields saved in flash (/n2k-seen), which also
+    // come from the WiFi gateway and NMEA0183 and survive a reboot.
+    html += "var N2K_F=[";
     {
         bool firstOpt = true;
         for (int i = 0; i < n2k_all_fields_count; ++i) n2k_append_opt(html, n2k_all_fields[i], firstOpt);
@@ -1215,31 +1145,79 @@ void handle_gauges_page() {
     html += "];\n";
     // Detected fields and undecoded PGNs: {"seen":[ids],"unsup":[[pgn,count],...]}
     html += "var N2K_INIT="; html += n2k_seen_json(); html += ";\n";
-    html += "var N2K_SEEN={};\n";
-    html += "var n2kShowAll=false;\n";
-    html += "var n2kLast=Date.now();\n";
+    html += "function n2kOpts(heard){\n";
+    html += "  var on='',off='';\n";
+    html += "  var non=0,noff=0;\n";
+    html += "  for(var i=0;i<N2K_F.length;i++){var v=N2K_F[i][0],l=N2K_F[i][1];if(heard&&heard[v]){on+='<option value=\"'+v+'\">&#10003; '+l+'</option>';non++;}else{off+='<option value=\"'+v+'\">'+l+'</option>';noff++;}}\n";
+    html += "  var h='<option value=\"0\">-- None --</option>';\n";
+    html += "  h+=on?'<optgroup label=\"&#10003; On your network ('+non+')\">'+on+'</optgroup><optgroup label=\"Not heard yet ('+noff+')\">'+off+'</optgroup>':off;\n";
+    html += "  return h+'<option value=\"__custom__\">Custom path...</option>';\n";
+    html += "}\n";
+    html += "var N2K_OPTS_HTML=n2kOpts(null);\n";
+    // Line under each dropdown: green if the chosen field is on the network,
+    // amber if not. Hidden until something has been heard.
+    html += "var N2K_HEARD=null,N2K_SEEN={},N2K_LIVE={};\n";
+    html += "function n2kHint(sel){\n";
+    html += "  var t=document.getElementById(sel.id.replace(/_s$/,'_t'))||sel;\n";
+    html += "  var h=t.nextElementSibling;\n";
+    html += "  if(!h||h.className!=='n2k-hint'){h=document.createElement('div');h.className='n2k-hint';h.style.cssText='font-size:0.85em;font-weight:600;margin:3px 0 6px';t.parentNode.insertBefore(h,t.nextSibling);}\n";
+    html += "  var v=sel.value;\n";
+    html += "  if(!N2K_HEARD||v==='0'||v==='__custom__'){h.style.display='none';return;}\n";
+    html += "  h.style.display='block';\n";
+    html += "  if(N2K_HEARD[v]){h.innerHTML='&#10003; On your network';h.style.color='#1a7f37';}\n";
+    html += "  else{h.innerHTML='&#9888; Not heard on your network yet';h.style.color='#b26a00';}\n";
+    html += "}\n";
+    html += "document.addEventListener('change',function(e){if(e.target.classList&&e.target.classList.contains('n2k-sel'))n2kHint(e.target);});\n";
+    // Re-fill dropdowns already on the page (including parked tabs), keeping
+    // whatever each one currently has selected.
+    html += "function regroupN2k(root){\n";
+    html += "  var sels=root.querySelectorAll('.n2k-sel');\n";
+    html += "  for(var i=0;i<sels.length;i++){var v=sels[i].value;if(!sels[i].options.length)continue;sels[i].innerHTML=N2K_OPTS_HTML;sels[i].value=v;n2kHint(sels[i]);}\n";
+    html += "}\n";
+    // Heard = live list ∪ saved list; regroup only when that changes
+    html += "var n2kHeardKey='';\n";
+    html += "function n2kApplyHeard(){\n";
+    html += "  var m={},ids=[];\n";
+    html += "  for(var k in N2K_SEEN)if(!m[k]){m[k]=1;ids.push(+k);}\n";
+    html += "  for(var k in N2K_LIVE)if(!m[k]){m[k]=1;ids.push(+k);}\n";
+    html += "  var key=ids.sort(function(a,b){return a-b;}).join(',');\n";
+    html += "  if(key===n2kHeardKey)return;\n";
+    html += "  n2kHeardKey=key;\n";
+    html += "  N2K_HEARD=ids.length?m:null;N2K_OPTS_HTML=n2kOpts(N2K_HEARD);\n";
+    html += "  regroupN2k(document);\n";
+    html += "  if(typeof tabNodes!=='undefined')for(var t in tabNodes)regroupN2k(tabNodes[t]);\n";
+    html += "}\n";
     html += "function n2kSetSeen(d){\n";
-    html += "  var seen={},n=0,changed=false;\n";
-    html += "  for(var i=0;i<d.seen.length;i++){seen[d.seen[i]]=1;n++;if(!N2K_SEEN[d.seen[i]])changed=true;}\n";
-    html += "  if(n!==Object.keys(N2K_SEEN).length)changed=true;\n";
+    html += "  var seen={},n=0;\n";
+    html += "  for(var i=0;i<d.seen.length;i++){seen[d.seen[i]]=1;n++;}\n";
     html += "  N2K_SEEN=seen;\n";
     html += "  var u=d.unsup.slice().sort(function(a,b){return b[1]-a[1];}).slice(0,6);\n";
     html += "  var t=n+(n===1?' field':' fields')+' detected';\n";
     html += "  if(u.length)t+='; undecoded PGNs: '+u.map(function(x){return x[0]+' x'+x[1];}).join(', ');\n";
     html += "  var el=document.getElementById('n2kInfo');\n";
     html += "  if(el)el.textContent=t;\n";
-    html += "  return changed;\n";
+    html += "  n2kApplyHeard();\n";
     html += "}\n";
-
-    // Option list for one select: [[value,label],...]. `val` is the current value.
-    html += "function n2kOptions(val){\n";
-    html += "  var out=[['0','-- None --']];\n";
-    html += "  for(var i=0;i<N2K_OPTS.length;i++){\n";
-    html += "    var o=N2K_OPTS[i],id=String(o[0]);\n";
-    html += "    if(n2kShowAll||o[2]||N2K_SEEN[id]||id===val)out.push([id,o[1]]);\n";
-    html += "  }\n";
-    html += "  out.push(['__custom__','Custom path...']);\n";
-    html += "  return out;\n";
+    // Asked for once the page has settled (the server handles one request at
+    // a time and drops some while the page is loading), retried if dropped.
+    html += "function loadHeard(n){\n";
+    html += "  fetch('/n2k-sources').then(function(r){return r.json();}).then(function(d){\n";
+    html += "    var m={};for(var i=0;i<d.length;i++)m[d[i].f]=1;\n";
+    html += "    N2K_LIVE=m;n2kApplyHeard();\n";
+    html += "  }).catch(function(){if(n<5)setTimeout(function(){loadHeard(n+1);},1500);});\n";
+    html += "}\n";
+    html += "setTimeout(function(){loadHeard(0);},1500);\n";
+    // Re-read the saved list. Throttled to once per 5 s unless forced.
+    html += "var n2kLast=Date.now();\n";
+    html += "function n2kRefresh(force){\n";
+    html += "  var now=Date.now();\n";
+    html += "  if(!force&&now-n2kLast<5000)return;\n";
+    html += "  n2kLast=now;\n";
+    html += "  fetch('/n2k-seen').then(function(r){return r.json();}).then(n2kSetSeen).catch(function(){});\n";
+    html += "}\n";
+    html += "function n2kClear(){\n";
+    html += "  if(!confirm('Forget all detected fields? They will reappear as the device receives data again. Fields in use stay selectable.'))return;\n";
+    html += "  fetch('/n2k-seen-clear',{method:'POST'}).then(function(){N2K_LIVE={};n2kRefresh(true);setTimeout(function(){loadHeard(0);},1500);}).catch(function(){});\n";
     html += "}\n";
 
     // Populate all .n2k-sel selects within a given DOM root element.
@@ -1255,15 +1233,9 @@ void handle_gauges_page() {
     html += "    var txt=document.getElementById(sel.id.replace(/_s$/,'_t'));\n";
     html += "    var custom=!!(txt&&txt.style.display!=='none');\n";
     html += "    var val=custom?txt.value:(hid?hid.value:(sel.getAttribute('data-val')||'0'));\n";
-    html += "    var opts=n2kOptions(custom?'':val);\n";
-    html += "    sel.innerHTML='';\n";
+    html += "    sel.innerHTML=N2K_OPTS_HTML;\n";
     html += "    var found=false;\n";
-    html += "    for(var j=0;j<opts.length;j++){\n";
-    html += "      var op=document.createElement('option');\n";
-    html += "      op.value=opts[j][0];op.textContent=opts[j][1];\n";
-    html += "      sel.appendChild(op);\n";
-    html += "      if(!custom&&opts[j][0]===val){sel.selectedIndex=j;found=true;}\n";
-    html += "    }\n";
+    html += "    for(var j=0;!custom&&j<sel.options.length;j++){if(sel.options[j].value===val){sel.selectedIndex=j;found=true;break;}}\n";
     html += "    if(custom){\n";
     html += "      sel.value='__custom__';\n";
     html += "    }else if(!found&&val!=='0'&&val!==''){\n";
@@ -1271,28 +1243,10 @@ void handle_gauges_page() {
     html += "      if(txt){txt.style.display='inline-block';txt.value=val;}\n";
     html += "      if(hid)hid.value=val;\n";
     html += "    }\n";
+    html += "    n2kHint(sel);\n";
     html += "  }\n";
     html += "}\n";
-
-    // Re-read what has been received. Throttled to once per 5 s unless forced.
-    html += "function n2kRefresh(force){\n";
-    html += "  var now=Date.now();\n";
-    html += "  if(!force&&now-n2kLast<5000)return;\n";
-    html += "  n2kLast=now;\n";
-    html += "  fetch('/n2k-seen').then(function(r){return r.json();}).then(function(d){\n";
-    html += "    if(n2kSetSeen(d))populateN2kSelects(document.getElementById('screen-content'));\n";
-    html += "  }).catch(function(){});\n";
-    html += "}\n";
-    html += "function n2kToggleAll(on){\n";
-    html += "  n2kShowAll=on;\n";
-    html += "  populateN2kSelects(document.getElementById('screen-content'));\n";
-    html += "}\n";
-    html += "function n2kClear(){\n";
-    html += "  if(!confirm('Forget all detected fields? They will reappear as the device receives data again. Fields in use stay selectable.'))return;\n";
-    html += "  fetch('/n2k-seen-clear',{method:'POST'}).then(function(){n2kRefresh(true);}).catch(function(){});\n";
-    html += "}\n";
     html += "n2kSetSeen(N2K_INIT);\n";
-
 
     // ── preload generation counter — incremented on every deliberate tab click ──
     // Causes any in-flight background preload loop to abort, so the user's
@@ -1313,7 +1267,7 @@ void handle_gauges_page() {
     html += "  fetch('/gauges/switch?s='+idx).catch(function(){});\n";
     html += "  parkTab();\n";
     html += "  n2kRefresh(false);\n";
-    html += "  if(unparkTab(idx)){populateN2kSelects(document.getElementById('screen-content'));return;}\n";
+    html += "  if(unparkTab(idx))return;\n";
     html += "  loadScreenFragment(idx,-1);\n";
     html += "}\n";
 
@@ -1468,7 +1422,7 @@ void handle_gauges_page() {
     html += "}\n";
 
     // Keepalive: ping every 8s so the idle watchdog doesn't resume prematurely
-    html += "setInterval(function(){fetch('/gauges/ping').catch(function(){});},8000);\n";
+    html += "setInterval(function(){fetch('/gauges/ping').then(function(r){return r.json();}).then(function(j){(j.ais||[]).forEach(function(v,i){if(v<0)return;var e=document.querySelector('select[name=ais_range_'+i+']');if(e&&document.activeElement!==e&&e.value!=String(v))e.value=String(v);});}).catch(function(){});},8000);\n";
     // Immediate resume when user navigates away or closes the page
     html += "window.addEventListener('pagehide',function(){navigator.sendBeacon('/gauges/close');});\n";
     html += "window.addEventListener('beforeunload',function(){navigator.sendBeacon('/gauges/close');});\n";
@@ -1926,7 +1880,7 @@ void handle_gauges_screen() {
     const char* ctNames[] = {"Line Chart","Bar Chart","Scatter Plot"};
     for (int ct = 0; ct < 3; ct++) {
         html += "<option value='" + String(ct) + "'";
-        if (screen_configs[s].graph_chart_type == ct) html += " selected";
+        if ((screen_configs[s].graph_chart_type & GRAPH_CHART_TYPE_MASK) == ct) html += " selected";
         html += ">" + String(ctNames[ct]) + "</option>";
     }
     html += "</select></label></div>";
@@ -1981,6 +1935,9 @@ void handle_gauges_screen() {
         html += ">" + String(ais_range_preset(static_cast<uint8_t>(range))->label) + "</option>";
     }
     html += "</select></label></div>";
+    html += "<div style='margin-bottom:8px;'><label><input type='checkbox' name='ais_names_" + String(s) + "' value='1'"
+            + String(ais_show_names(s) ? " checked" : "") + "> Show vessel names</label>"
+            "<div style='font-size:0.85em;color:#888'>Names the 10 nearest vessels on the radar. The info box always shows the name.</div></div>";
     html += "<div style='margin-bottom:8px;'>";
     html += "<label>Background Colour: <input name='ais_bg_color_" + String(s) + "' type='color' value='" + String(screen_configs[s].number_bg_color[0] ? screen_configs[s].number_bg_color : "#001020") + "'></label></div>";
     } // end displayType == DISPLAY_TYPE_AIS
@@ -2000,7 +1957,7 @@ void handle_gauges_screen() {
     // ── Anchor Alarm config ───────────────────────────────────────────────
     if (displayType == DISPLAY_TYPE_ANCHOR) {
     html += "<h4>Anchor Alarm Settings</h4>";
-    html += "<p style='color:#aaa;'>Tap the map to place the anchor, or use <b>Drop Here</b> to drop at the current boat position. Once dropped, the button changes to <b>Weigh anchor</b>: tap it to remove the anchor and disable its alarm, keeping the configured radius. Use [&minus;]/[+] to adjust the alarm radius. Arm/disarm the alarm with the ALARM button.</p>";
+    html += "<p style='color:#aaa;'>Tap the map to place the anchor, or use the arrow button (<b>Drop here</b>) to drop at the current boat position. Once dropped, the button changes to <b>Weigh anchor</b>: tap it to remove the anchor and disable its alarm, keeping the configured radius. Use [&minus;]/[+] to adjust the alarm radius. Arm/disarm the alarm with the bell button (red when armed).</p>";
     html += "<p style='color:#aaa;'>GPS position is required (NMEA 2000 PGN 129025/129029). Track history is stored in RAM and lost on reboot.</p>";
     // Depth source — stored in number_path (unused for anchor display type)
     {
@@ -2445,6 +2402,14 @@ void handle_save_gauges() {
                         screen_configs[s].graph_time_range = (uint8_t)config_server.arg(aisRangeKey).toInt();
                     }
 
+                    // AIS vessel names — a checkbox, so it is only sent when ticked.
+                    // The range select is always sent with an AIS screen's settings.
+                    if (screen_configs[s].display_type == DISPLAY_TYPE_AIS && config_server.hasArg(aisRangeKey)) {
+                        ais_set_show_names_cfg(&screen_configs[s], config_server.hasArg("ais_names_" + String(s)));
+                    } else if (screen_configs[s].display_type != DISPLAY_TYPE_AIS) {
+                        ais_set_show_names_cfg(&screen_configs[s], 0);  // leave graph chart types clean
+                    }
+
                     // AIS background colour — only apply for AIS screens
                     String aisBgColorKey = "ais_bg_color_" + String(s);
                     if (screen_configs[s].display_type == DISPLAY_TYPE_AIS && config_server.hasArg(aisBgColorKey)) {
@@ -2684,6 +2649,90 @@ void handle_save_gauges() {
     }
 }
 
+// Save the screen settings now, outside the web page (e.g. the AIS range
+// buttons on the display). Writes the NVS blob for screen s and, when a card
+// is fitted, /config/screens.bin (which is loaded in preference to NVS).
+// Returns false if it should be tried again later.
+bool save_screen_config_now(int s) {
+    if (s < 0 || s >= NUM_SCREENS) return true;
+    for (int i = 0; i < NUM_SCREENS; ++i)
+        for (int g = 0; g < 2; ++g) for (int p = 0; p < 5; ++p) screen_configs[i].cal[g][p] = gauge_cal[i][g][p];
+
+    nvs_handle_t h;
+    if (nvs_open(PREF_NAMESPACE, NVS_READWRITE, &h) == ESP_OK) {
+        char key[16];
+        snprintf(key, sizeof(key), "screen%d", s);
+        esp_err_t err = nvs_set_blob(h, key, &screen_configs[s], sizeof(ScreenConfig));
+        nvs_commit(h);
+        nvs_close(h);
+        Serial.printf("[SAVE] screen %d to NVS -> %s\n", s + 1, esp_err_to_name(err));
+    }
+
+    if (SD_MMC.cardType() == CARD_NONE) return true;
+    // SDMMC needs internal RAM for DMA; try again later if it's short
+    if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 20 * 1024) {
+        Serial.println("[SAVE] internal RAM low, card write postponed");
+        return false;
+    }
+    if (!SD_MMC.exists("/config")) SD_MMC.mkdir("/config");
+    size_t total = sizeof(ScreenConfig) * NUM_SCREENS;
+    File f = SD_MMC.open("/config/screens.bin.tmp", FILE_WRITE);
+    if (!f) { Serial.println("[SAVE] can't open /config/screens.bin.tmp"); return true; }
+    size_t wrote = f.write((const uint8_t *)screen_configs, total);
+    f.flush();
+    f.close();
+    if (wrote == total) {
+        SD_MMC.remove("/config/screens.bin");
+        SD_MMC.rename("/config/screens.bin.tmp", "/config/screens.bin");
+        Serial.printf("[SAVE] screen %d to /config/screens.bin\n", s + 1);
+    } else {
+        SD_MMC.remove("/config/screens.bin.tmp");
+        Serial.printf("[SAVE] short write to card (%u/%u B), original kept\n", (unsigned)wrote, (unsigned)total);
+    }
+    return true;
+}
+
+// Data Sources page: which NMEA 2000 device and instance each value is
+// following, refreshed every 2 s from /n2k-sources
+static void handle_sources_page() {
+    String html = "<!DOCTYPE html><html><head><meta charset='UTF-8'>";
+    html += STYLE;
+    html += "<title>Data Sources</title></head><body><div class='container'>";
+    html += "<h2>Data Sources</h2>";
+    html += "<p style='font-size:0.9em'>Each value on your display follows one device. With two of the same "
+            "(two GPSs, two engines) the lowest instance wins, then the lowest device address. "
+            "If that device goes quiet for 10 seconds the display moves to the next one.</p>";
+    html += "<table style='width:100%;border-collapse:collapse;font-size:0.9em'>"
+            "<thead><tr style='text-align:left;border-bottom:1px solid #ccc'>"
+            "<th>Data</th><th>Value</th><th>Device</th><th>Instance</th><th>Last heard</th></tr></thead>"
+            "<tbody id='rows'><tr><td colspan='5'>Waiting for data&hellip;</td></tr></tbody></table>";
+    html += "<p style='margin-top:20px'><a href='/'>&#8592; Back</a></p>";
+    html += "<script>"
+            "function fmt(v,u,n){if(v===null)return '--';"
+            "if(/Latitude|Longitude/.test(n))return v.toFixed(5);"
+            "if(u=='Hz')return Math.round(v*60)+' rpm';"
+            "if(u=='K')return (v-273.15).toFixed(1)+' &deg;C';"
+            "if(u=='ratio')return (v*100).toFixed(0)+' %';"
+            "if(u=='m/s')return (v*1.943844).toFixed(1)+' kn';"
+            "if(u=='rad')return (v*180/Math.PI).toFixed(1)+' &deg;';"
+            "if(u=='Pa')return (v/100).toFixed(0)+' mbar';"
+            "if(u=='m3')return (v*1000).toFixed(0)+' L';"
+            "if(u=='s')return (v/3600).toFixed(1)+' h';"
+            "if(u=='m_depth'||u=='m')return v.toFixed(1)+' m';"
+            "return v.toFixed(Math.abs(v)<1000?1:0)+(u?' '+u:'');}"
+            "function load(){fetch('/n2k-sources').then(function(r){return r.json();}).then(function(d){"
+            "var h='';d.sort(function(a,b){return a.name<b.name?-1:1;});"
+            "d.forEach(function(e){var n=e.name.replace(/ \\[.*\\]$/,'');"
+            "var age=e.age_ms<2000?'now':Math.round(e.age_ms/1000)+' s ago';"
+            "h+='<tr style=\"border-bottom:1px solid #eee\"><td>'+n+'</td><td>'+fmt(e.value,e.u,n)+'</td><td>'+e.src+'</td><td>'+e.inst+'</td><td>'+age+'</td></tr>';});"
+            "document.getElementById('rows').innerHTML=h||'<tr><td colspan=5>No NMEA 2000 data heard yet</td></tr>';"
+            "}).catch(function(){});}"
+            "load();setInterval(load,2000);"
+            "</script>";
+    html += "</div></body></html>";
+    config_server.send(200, "text/html", html);
+}
+
 void handle_root() {
     int cs = ui_get_current_screen();
     String html = "<html><head>";
@@ -2718,6 +2767,7 @@ void handle_root() {
     html += "<button class='tab-btn' onclick=\"location.href='/assets'\">Assets</button>";
     html += "<button class='tab-btn' onclick=\"location.href='/device'\">Device Settings</button>";
     html += "<button class='tab-btn' onclick=\"location.href='/update'\">Firmware Update</button>";
+    html += "<button class='tab-btn' onclick=\"location.href='/sources'\">Data Sources</button>";
     html += "</div>"; // root-actions
     html += "<div style='text-align:center;margin-top:18px;font-size:0.8em;color:#888;'>Firmware: " + String(FW_VERSION) + "</div>";
     html += "</div>"; // tab-content
@@ -3425,7 +3475,15 @@ void setup_network() {
     config_server.on("/gauges", handle_gauges_page);
     config_server.on("/gauges/ping", []() {
         g_config_page_last_seen = millis();
-        config_server.send(204);
+        // AIS range per screen (-1 if not AIS), so the page follows the
+        // + / - buttons on the display
+        String j = "{\"ais\":[";
+        for (int s = 0; s < NUM_SCREENS; s++) {
+            if (s) j += ",";
+            j += String(screen_configs[s].display_type == DISPLAY_TYPE_AIS ? (int)screen_configs[s].graph_time_range : -1);
+        }
+        j += "]}";
+        config_server.send(200, "application/json", j);
     });
     config_server.on("/gauges/close", []() {
         Serial.println("[CFG] Config page closed (explicit), resuming");
@@ -3461,6 +3519,7 @@ void setup_network() {
     config_server.on("/save-wifi", HTTP_POST, handle_save_wifi);
     config_server.on("/scan-wifi", HTTP_GET, handle_scan_wifi);
     config_server.on("/scan-wifi-results", HTTP_GET, handle_scan_wifi_results);
+    config_server.on("/sources", HTTP_GET, handle_sources_page);
     config_server.on("/n2k-seen", HTTP_GET, []() {
         config_server.sendHeader("Cache-Control", "no-store");
         config_server.send(200, "application/json", n2k_seen_json());
@@ -3468,6 +3527,9 @@ void setup_network() {
     config_server.on("/n2k-seen-clear", HTTP_POST, []() {
         n2k_seen_clear();
         config_server.send(200, "application/json", "{\"ok\":true}");
+    });
+    config_server.on("/n2k-sources", HTTP_GET, []() {
+        config_server.send(200, "application/json", n2k_sources_json());
     });
     config_server.on("/n2k-stats", HTTP_GET, []() {
         if (nmea0183::enabled()) {

@@ -325,6 +325,11 @@ extern uint8_t LCD_Backlight;
 extern "C" int ui_get_current_screen(void);
 extern "C" void ui_set_screen(int screen_num);
 
+// AIS screens: vessel names on the plot (see AIS_SHOW_NAMES_BIT)
+bool ais_show_names(int screen) {
+    return screen >= 0 && screen < NUM_SCREENS && ais_show_names_cfg(&screen_configs[screen]);
+}
+
 void save_preferences(bool skip_screen_blobs = false) {
     preferences.end();
     if (!preferences.begin(SETTINGS_NAMESPACE, false)) {
@@ -1045,7 +1050,7 @@ void handle_gauges_page() {
     // Keepalive: ping every 8s so the 60s idle watchdog doesn't resume WS
     // Only a visible tab keeps Signal K paused: a forgotten background tab
     // (or a phone with the page left open) mustn't stop the display's data.
-    html += "setInterval(function(){if(document.visibilityState==='visible')fetch('/gauges/ping').catch(function(){});},8000);\n";
+    html += "setInterval(function(){if(document.visibilityState==='visible')fetch('/gauges/ping').then(function(r){return r.json();}).then(function(j){(j.ais||[]).forEach(function(v,i){if(v<0)return;var e=document.querySelector('select[name=ais_range_'+i+']');if(e&&document.activeElement!==e&&e.value!=String(v))e.value=String(v);});}).catch(function(){});},8000);\n";
 
     // Load first tab on page load
     html += "document.addEventListener('DOMContentLoaded',function(){\n";
@@ -1459,7 +1464,7 @@ void handle_gauges_screen() {
     const char* ctNames[] = {"Line Chart","Bar Chart","Scatter Plot"};
     for (int ct = 0; ct < 3; ct++) {
         html += "<option value='" + String(ct) + "'";
-        if (screen_configs[s].graph_chart_type == ct) html += " selected";
+        if ((screen_configs[s].graph_chart_type & GRAPH_CHART_TYPE_MASK) == ct) html += " selected";
         html += ">" + String(ctNames[ct]) + "</option>";
     }
     html += "</select></label></div>";
@@ -1512,6 +1517,9 @@ void handle_gauges_screen() {
         html += ">" + String(aisRangeNames[ar]) + "</option>";
     }
     html += "</select></label></div>";
+    html += "<div style='margin-bottom:8px;'><label><input type='checkbox' name='ais_names_" + String(s) + "' value='1'"
+            + String(ais_show_names(s) ? " checked" : "") + "> Show vessel names</label>"
+            "<div style='font-size:0.85em;color:#888'>Names the 10 nearest vessels on the radar. The info box always shows the name.</div></div>";
     html += "<div style='margin-bottom:8px;'>";
     html += "<label>Background Colour: <input name='ais_bg_color_" + String(s) + "' type='color' value='" + String(screen_configs[s].number_bg_color[0] ? screen_configs[s].number_bg_color : "#001020") + "'></label></div>";
     html += "</div>"; // close aisconfig
@@ -1519,7 +1527,7 @@ void handle_gauges_screen() {
     // ── Anchor Alarm config ───────────────────────────────────────────────
     html += "<div id='anchorconfig_" + String(s) + "' style='display:" + String(screen_configs[s].display_type == 9 ? "block" : "none") + ";'>";
     html += "<h4>Anchor Alarm Settings</h4>";
-    html += "<p style='color:#aaa;'>Use <b>Drop Here</b> to drop the anchor at the current GPS position. Once dropped, the button changes to <b>Weigh anchor</b>: tap it to remove the anchor and disable its alarm, keeping the configured radius. Use [&minus;]/[+] to adjust the alarm radius (10&ndash;95&nbsp;m). Use the <b>&uarr;&darr;&larr;&rarr;</b> d-pad buttons to nudge the anchor position. Arm/disarm the buzzer with the ALARM button.</p>";
+    html += "<p style='color:#aaa;'>Use the arrow button (<b>Drop here</b>) to drop the anchor at the current GPS position. Once dropped, the button changes to <b>Weigh anchor</b>: tap it to remove the anchor and disable its alarm, keeping the configured radius. Use [&minus;]/[+] to adjust the alarm radius (10&ndash;95&nbsp;m). Use the <b>&uarr;&darr;&larr;&rarr;</b> d-pad buttons to nudge the anchor position. Arm/disarm the buzzer with the bell button (red when armed).</p>";
     html += "<p style='color:#aaa;'><b>Signal K paths used:</b><br>"
             "&bull; <code>navigation.position</code> &mdash; GPS lat/lon<br>"
             "&bull; <code>navigation.courseOverGroundTrue</code> &mdash; COG (radians)<br>"
@@ -1936,6 +1944,14 @@ void handle_save_gauges() {
                         screen_configs[s].graph_time_range = (uint8_t)config_server.arg(aisRangeKey).toInt();
                     }
 
+                    // AIS vessel names — a checkbox, so it is only sent when ticked.
+                    // The range select is always sent with an AIS screen's settings.
+                    if (screen_configs[s].display_type == DISPLAY_TYPE_AIS && config_server.hasArg(aisRangeKey)) {
+                        ais_set_show_names_cfg(&screen_configs[s], config_server.hasArg("ais_names_" + String(s)));
+                    } else if (screen_configs[s].display_type != DISPLAY_TYPE_AIS) {
+                        ais_set_show_names_cfg(&screen_configs[s], 0);  // leave graph chart types clean
+                    }
+
                     // AIS background colour — only apply for AIS screens
                     String aisBgColorKey = "ais_bg_color_" + String(s);
                     if (screen_configs[s].display_type == DISPLAY_TYPE_AIS && config_server.hasArg(aisBgColorKey)) {
@@ -2135,6 +2151,49 @@ void handle_save_gauges() {
     } else {
         config_server.send(405, "text/plain", "Method Not Allowed");
     }
+}
+
+// Save the screen settings now, outside the web page (e.g. the AIS range
+// buttons on the display). Writes the NVS blob for screen s and, when a card
+// is fitted, /config/screens.bin (which is loaded in preference to NVS).
+// Returns false if it should be tried again later.
+bool save_screen_config_now(int s) {
+    if (s < 0 || s >= NUM_SCREENS) return true;
+    for (int i = 0; i < NUM_SCREENS; ++i)
+        for (int g = 0; g < 2; ++g) for (int p = 0; p < 5; ++p) screen_configs[i].cal[g][p] = gauge_cal[i][g][p];
+
+    nvs_handle_t h;
+    if (nvs_open(PREF_NAMESPACE, NVS_READWRITE, &h) == ESP_OK) {
+        char key[16];
+        snprintf(key, sizeof(key), "screen%d", s);
+        esp_err_t err = nvs_set_blob(h, key, &screen_configs[s], sizeof(ScreenConfig));
+        nvs_commit(h);
+        nvs_close(h);
+        Serial.printf("[SAVE] screen %d to NVS -> %s\n", s + 1, esp_err_to_name(err));
+    }
+
+    if (SD_MMC.cardType() == CARD_NONE) return true;
+    // SDMMC needs internal RAM for DMA; try again later if it's short
+    if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 20 * 1024) {
+        Serial.println("[SAVE] internal RAM low, card write postponed");
+        return false;
+    }
+    if (!SD_MMC.exists("/config")) SD_MMC.mkdir("/config");
+    size_t total = sizeof(ScreenConfig) * NUM_SCREENS;
+    File f = SD_MMC.open("/config/screens.bin.tmp", FILE_WRITE);
+    if (!f) { Serial.println("[SAVE] can't open /config/screens.bin.tmp"); return true; }
+    size_t wrote = f.write((const uint8_t *)screen_configs, total);
+    f.flush();
+    f.close();
+    if (wrote == total) {
+        SD_MMC.remove("/config/screens.bin");
+        SD_MMC.rename("/config/screens.bin.tmp", "/config/screens.bin");
+        Serial.printf("[SAVE] screen %d to /config/screens.bin\n", s + 1);
+    } else {
+        SD_MMC.remove("/config/screens.bin.tmp");
+        Serial.printf("[SAVE] short write to card (%u/%u B), original kept\n", (unsigned)wrote, (unsigned)total);
+    }
+    return true;
 }
 
 void handle_root() {
@@ -2710,7 +2769,15 @@ void setup_network() {
     config_server.on("/gauges", handle_gauges_page);
     config_server.on("/gauges/ping", []() {
         g_config_page_last_seen = millis();
-        config_server.send(204);
+        // AIS range per screen (-1 if not AIS), so the page follows the
+        // + / - buttons on the display
+        String j = "{\"ais\":[";
+        for (int s = 0; s < NUM_SCREENS; s++) {
+            if (s) j += ",";
+            j += String(screen_configs[s].display_type == DISPLAY_TYPE_AIS ? (int)screen_configs[s].graph_time_range : -1);
+        }
+        j += "]}";
+        config_server.send(200, "application/json", j);
     });
     config_server.on("/gauges/screen", handle_gauges_screen);
     config_server.on("/gauges/switch", []() {

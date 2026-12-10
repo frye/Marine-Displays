@@ -12,6 +12,8 @@ extern "C" {
 // Maximum number of AIS targets to track. When full, the target furthest from
 // own ship is dropped (see ais_targets.h).
 #define AIS_MAX_TARGETS 150
+// At most this many targets are drawn (the nearest), each as LVGL objects.
+#define AIS_MAX_DRAWN 50
 
 // Create the AIS radar display on the given screen (screen_num 0-4).
 void ais_display_create(int screen_num);
@@ -23,6 +25,9 @@ void ais_display_create(int screen_num);
 // own_hdg: own heading (degrees true) — used for head-up north indicator
 void ais_display_update(int screen_num, float own_lat, float own_lon,
                         float own_cog, float own_sog, float own_hdg);
+
+// Call from loop(): saves a range changed with the + / - buttons.
+void ais_display_poll(void);
 
 // Remove all LVGL objects owned by the AIS display for the given screen.
 void ais_display_destroy(int screen_num);

@@ -19,7 +19,7 @@ It features:
 - Graph display with the option for an additional data source & data retained while device is powered
 - Navigation Display with heading & Dual data fields
 - Position and Time display
-- AIS Radar display, with ranges from 0.1 to 20 NM including 0.25 NM. A SOG report above 0.5 kn turns a vessel green and marks it UNDERWAY immediately. Speeds above 0.3 through 0.5 kn need two fresh reports for green; two reports at or below 0.2 kn turn it blue. Between thresholds it keeps its confirmed colour. Grey means motion is unconfirmed or SOG is unknown; orange means lost and takes priority over motion colours. Tap the "i" button in the bottom-right corner, or tap a vessel, to open the vessel info box: the selected vessel is bracketed in yellow, ◀ ▶ step through vessels nearest first, and the card shows name, range, bearing, SOG, COG, CPA, TCPA and n/N. × closes it again.
+- AIS Radar display, with ranges from 0.1 to 20 NM including 0.25 NM. Up to 150 vessels are tracked and the nearest 50 in range are drawn. Names on the plot are off by default; "Show vessel names" in the AIS screen settings names the nearest 10. A SOG report above 0.5 kn turns a vessel green and marks it UNDERWAY immediately. Speeds above 0.3 through 0.5 kn need two fresh reports for green; two reports at or below 0.2 kn turn it blue. Between thresholds it keeps its confirmed colour. Grey means motion is unconfirmed or SOG is unknown; orange means lost (no position for 6 minutes) and takes priority over motion colours. A vessel is removed after 10 minutes. Tap the "i" button in the bottom-right corner, or tap a vessel, to open the vessel info box: the selected vessel is bracketed in yellow, ◀ ▶ step through vessels nearest first, and the card shows name, range, bearing, SOG, COG, CPA, TCPA and n/N. Names on the plot are hidden while the card is open. × closes it again.
 - Dimming with night mode, display sleep options
 - Unit conversions
 - OTA updates
@@ -28,18 +28,19 @@ It features:
 ### AIS zoom controls
 
 On the AIS radar, the top-right `+` button zooms in to the next smaller radius;
-`-` below it zooms out. They stop and dim at 0.1 and 20 NM. Each screen keeps
-its selected radius when reopened or restarted, and the web settings show the
-same selection on reload. If storage fails, the range stays unchanged and a
-`[AIS] Range save failed` message is logged. The vessel-card close button matches
-the size of the `i` and zoom buttons.
+`-` below it zooms out. They stop and dim at 0.1 and 20 NM. A range changed on
+the display is saved when you leave the AIS screen (or five minutes after the
+last press), not while you watch it, because saving to internal flash briefly
+glitches the picture. The web settings show the same selection.
 
 ### Anchor controls
 
-Anchor Watch uses AIS-style blue-bordered controls: 44-pixel round radius and
-nudge buttons, with matching pill buttons for Drop Here/Weigh anchor and Alarm.
-The nudge buttons are spaced apart for touch; radius steps and limits, anchor
-placement, and alarm behavior are unchanged. An armed alarm still turns red.
+Every on-screen button on the AIS and Anchor screens is the same 44-pixel round,
+blue-bordered button as the AIS "i" button (shared/DisplayUi/src/display_button.h).
+On Anchor Watch, Drop here/Weigh anchor is an arrow button and the alarm is a bell
+button, each with a caption underneath. The nudge buttons are spaced apart for
+touch; radius steps and limits, anchor placement, and alarm behavior are
+unchanged. An armed alarm still turns red.
 As on AIS, a repeat tap on the same button within 200 ms is treated as contact
 bounce; taps on different buttons are never filtered.
 
@@ -100,8 +101,9 @@ The current time is shown under the range, for example `VECT 2 min`.
 A short crossbar marks the projected position. If the projection runs past
 the outer ring, the line stops at the ring with a small open chevron instead,
 meaning it continues beyond the plot. Lines are drawn behind all vessel
-symbols, never stretched to look longer, and omitted when less than 3 pixels
-would show beyond the bow.
+symbols and your own boat, never stretched to look longer, and omitted when
+less than 3 pixels would show beyond the bow. Only the nearest 50 targets,
+the ones drawn, get a vector.
 
 Only confirmed moving targets with a valid COG and SOG get a vector. Lost,
 stationary, unconfirmed and unknown-motion targets keep their symbols without
@@ -119,19 +121,15 @@ Signal K polls retain history by vessel key and count only increasing speed time
 
 ### Checking display refresh
 
-AIS and Anchor Watch batch sensor-driven visual updates at most every 200 ms.
-Unchanged maps and labels are left alone; SOG-only changes update the AIS label,
-not the radar canvas. Anchor alarm checks and track sampling still run before
-the repaint gate. Target reports retain their slower, one-second redraw limit.
+Anchor Watch batches sensor-driven visual updates at most every 200 ms, and
+unchanged maps and labels are left alone. Alarm checks and track sampling still
+run before the repaint gate.
 
-The AIS radar keeps its rings, crosshair and own-ship icon in a cached layer.
-When targets or the "N" marker move, only the areas they left and entered are
-restored from that layer and redrawn, so a typical update touches a few
-thousand pixels instead of the whole 480x480 screen. Each target's area
-includes its movement vector and end marker, so long vectors enlarge it. Range or background
-colour changes, and very large changes, still repaint the full radar. This
-keeps PSRAM traffic down while the panel is reading the framebuffer, which is
-the likely cause of the brief sideways shift seen during full repaints.
+The AIS radar is built from LVGL objects (rings, targets and labels) rather than
+a full-screen canvas, so a change only redraws the small area around what moved.
+That keeps PSRAM traffic down while the panel is reading the framebuffer, which
+was the cause of the brief sideways shift seen during full repaints. It still
+redraws at most once a second for target reports.
 
 The existing `ENABLE_RGB_DIAG` build flag enables serial `[DISPLAY]` reports
 every five seconds. They show AIS/anchor map render counts and elapsed render
@@ -152,7 +150,7 @@ that the horizontal nudge/flicker is gone.
 
 The repaint-policy host check is `tools\test_display_refresh.cpp`, with the same
 include path as the AIS range check. It also covers the dirty-area merging in
-`src\dirty_rects.h`. Without a local compiler, `pip install ziglang` and
+`src\dirty_rects.h`, kept for canvas screens. Without a local compiler, `pip install ziglang` and
 `python -m ziglang c++ -std=c++17 -IESP32-S3_Square_Display-NMEA\src tools\test_display_refresh.cpp`
 works. SDK upgrades and panel timing changes are not part of this rendering change.
 

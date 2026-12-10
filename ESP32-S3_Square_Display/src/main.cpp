@@ -866,10 +866,9 @@ extern "C" void update_needles_for_screen(int screen_num) {
         }
         return;
     } else if (screen_configs[screen_idx].display_type == DISPLAY_TYPE_AIS) {
-        // AIS radar display — fetch targets from Signal K REST API, then redraw
-        String sk_ip = get_signalk_server_ip();
-        uint16_t sk_port = get_signalk_server_port();
-        if (!nmea0183::enabled()) ais_fetch_targets(sk_ip.c_str(), sk_port);
+        // AIS radar display — targets arrive over the Signal K connection
+        // (see enqueue_ais_subscription in signalk_config.cpp), or from the
+        // NMEA0183 input when that is the selected source
         // Own-boat nav data: COG/SOG from Signal K (radians/m→s → degrees/knots)
         float own_cog_rad = get_sensor_value_by_path("navigation.courseOverGroundTrue");
         float own_sog_ms  = get_sensor_value_by_path("navigation.speedOverGround");
@@ -1352,6 +1351,7 @@ void setup() {
 void loop() {
     poll_nmea0183_input();
     wifi_keepalive();
+    ais_display_poll();   // save an AIS range changed on the display
     {   // Log any web request that holds up the display for over a second
         uint32_t t0 = millis();
         config_server.handleClient();

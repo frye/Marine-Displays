@@ -885,8 +885,8 @@ extern "C" void update_needles_for_screen(int screen_num) {
         return;
     } else if (screen_configs[screen_idx].display_type == DISPLAY_TYPE_ANCHOR) {
         // Anchor alarm — own-boat GPS position + COG/SOG
-        float own_cog_deg = get_sensor_value_by_path(String((int)N2K_COG));
-        float own_sog_ms  = get_sensor_value_by_path(String((int)N2K_SOG));
+        float own_cog_deg = get_live_value_by_path(String((int)N2K_COG));
+        float own_sog_ms  = get_live_value_by_path(String((int)N2K_SOG));
         // Depth source is stored in number_path as N2K field ID string (empty = none)
         float depth_m = NAN;
         if (screen_configs[screen_idx].number_path[0] != '\0') {
@@ -1365,6 +1365,7 @@ void setup() {
 void loop() {
     poll_nmea0183_input();
     wifi_keepalive();
+    ais_display_poll();   // save an AIS range changed on the display
     config_server.handleClient();
     poll_wifi_scan();   // collect background WiFi scan results without blocking
     n2k_seen_service(); // persist newly seen fields once they settle

@@ -5,13 +5,13 @@
 #include "ais_vector.h"
 #include "display_refresh.h"
 #include "canvas_render.h"
-#include "dirty_rects.h"
 #include "LVGL_Driver.h"
 #include "signalk_config.h"
 #include "ui.h"
 #include "screen_config_c_api.h"
 #include "network_setup.h"
 #include "unit_convert.h"
+#include "display_button.h"
 #include <Arduino.h>
 #include <math.h>
 #include <HTTPClient.h>
@@ -34,16 +34,22 @@ struct PsramAllocatorAis {
 #define OWN_SHIP_SIZE     14
 #define TARGET_SIZE        8
 #define SELECT_BOX        14   // half-size of the brackets around the selected vessel
+#define SELECT_ARM         6   // length of each bracket arm
 #define KN_PER_MS     1.94384f
+#define AIS_MAX_NAMES     10   // names shown on at most this many targets (nearest)
 
 // ─── AIS target data ─────────────────────────────────────────────────────────
+// Up to AIS_MAX_TARGETS vessels are tracked (ais_targets.h: motion
+// confirmation, lost after 6 min, removed after 10 min). The nearest
+// AIS_MAX_DRAWN of those inside the range are drawn.
 static ais::TargetStore g_ais_store(psram_array<ais::Target>(AIS_MAX_TARGETS), AIS_MAX_TARGETS);  // PSRAM, see psram_alloc.h
 static SemaphoreHandle_t g_ais_mutex = NULL;
 
-// Snapshot taken under the mutex so the canvas can be drawn without holding it.
+// Snapshot taken under the mutex so the plot can be updated without holding it.
 typedef struct {
     uint32_t mmsi;
     float lat, lon, cog, sog;
+    float dist_m;
     bool  lost;
     ais::Motion motion;
     char  name[21];
@@ -56,51 +62,54 @@ static bool          g_ais_self_key_failed = false;
 #define AIS_FAIL_BACKOFF_MAX  60000   // back off to 1 min after repeated failures
 
 // ─── LVGL objects per screen ─────────────────────────────────────────────────
+// The plot is built from LVGL objects, not a canvas, so a change only redraws
+// the small area around what moved. Repainting a whole 480x480 canvas about
+// once a second made the picture slip sideways now and then: the canvas and
+// the frame buffer are both in PSRAM, and the panel's DMA ran short.
+#define AIS_MAX_RINGS 5
 static lv_obj_t*   a_bg[NUM_SCREENS]        = {};
-static lv_obj_t*   a_canvas[NUM_SCREENS]    = {};
-static lv_color_t* a_cbuf[NUM_SCREENS]      = {};
+static lv_obj_t*   a_touch[NUM_SCREENS]     = {};   // transparent layer: taps on vessels
 static lv_obj_t*   a_range_lbl[NUM_SCREENS] = {};
 static lv_obj_t*   a_vect_lbl[NUM_SCREENS]  = {};
 static lv_obj_t*   a_sog_lbl[NUM_SCREENS]   = {};
 static lv_obj_t*   a_cog_lbl[NUM_SCREENS]   = {};
 static lv_obj_t*   a_tgt_lbl[NUM_SCREENS]   = {};
+static lv_obj_t*   a_north[NUM_SCREENS]     = {};
+static lv_obj_t*   a_ring[NUM_SCREENS][AIS_MAX_RINGS] = {};
+static int         a_ring_range[NUM_SCREENS] = {-1,-1,-1,-1,-1};
+static lv_obj_t*   a_zoom_btn[NUM_SCREENS][2] = {};   // [0] = -, [1] = +
+static lv_obj_t*   a_bracket[NUM_SCREENS][4] = {};    // selection corners
+// Range changed on the display: saved when the AIS screen is left (saving to
+// internal flash briefly glitches the picture, so not while it's being watched),
+// or this long after the last press if the screen is never left
+#define AIS_RANGE_SAVE_LATEST_MS 300000UL
+static int           g_range_save_screen = -1;
+static unsigned long g_range_save_at = 0;
+static unsigned long g_range_retry_at = 0;   // after a save that has to be retried
+static lv_obj_t*  (*a_tgt_line)[AIS_MAX_DRAWN] = psram_array<lv_obj_t*[AIS_MAX_DRAWN]>(NUM_SCREENS);
+static lv_obj_t*  (*a_tgt_name)[AIS_MAX_DRAWN] = psram_array<lv_obj_t*[AIS_MAX_DRAWN]>(NUM_SCREENS);
+static uint16_t   (*a_tgt_col)[AIS_MAX_DRAWN]  = psram_array<uint16_t[AIS_MAX_DRAWN]>(NUM_SCREENS);
+// Triangle points for each target's line object (LVGL keeps the pointer)
+static lv_point_t (*a_tgt_pts)[AIS_MAX_DRAWN][4] = psram_array<lv_point_t[AIS_MAX_DRAWN][4]>(NUM_SCREENS);
+// Movement vectors (ais_vector.h): a line from the bow and its end marker, a
+// tick or a chevron. Created before the symbols so they stay behind them.
+static lv_obj_t*  (*a_vec_line)[AIS_MAX_DRAWN] = psram_array<lv_obj_t*[AIS_MAX_DRAWN]>(NUM_SCREENS);
+static lv_obj_t*  (*a_vec_mark)[AIS_MAX_DRAWN] = psram_array<lv_obj_t*[AIS_MAX_DRAWN]>(NUM_SCREENS);
+static ais_vector::Vector (*a_vec)[AIS_MAX_DRAWN] = psram_array<ais_vector::Vector[AIS_MAX_DRAWN]>(NUM_SCREENS);
+static lv_point_t (*a_vec_pts)[AIS_MAX_DRAWN][2]  = psram_array<lv_point_t[AIS_MAX_DRAWN][2]>(NUM_SCREENS);
+static lv_point_t (*a_mark_pts)[AIS_MAX_DRAWN][3] = psram_array<lv_point_t[AIS_MAX_DRAWN][3]>(NUM_SCREENS);
 
-// ─── Redraw rate-limit state (module scope so create() can reset them) ────────
-static unsigned long a_last_redraw[NUM_SCREENS]    = {};
+// ─── Redraw state (module scope so create() can force a redraw) ──────────────
+static unsigned long a_last_redraw[NUM_SCREENS] = {};
 static display_refresh::Gate a_visual_gate[NUM_SCREENS];
-static display_refresh::AisPlot a_prev_plot[NUM_SCREENS] = {};
 static display_refresh::OwnVelocity a_card_vel[NUM_SCREENS] = {};  // last shown in the card
 static uint32_t      a_prev_revision[NUM_SCREENS]  = {};
 static int           a_prev_lost_count[NUM_SCREENS] = {};
-static bool          a_force_redraw[NUM_SCREENS]   = {};
-
-// ─── Partial repaint state ────────────────────────────────────────────────────
-// Rings, crosshair and own ship never move in head-up mode, so they live in a
-// cached layer. Each update restores only the areas whose targets or "N"
-// moved, keeping PSRAM traffic low enough not to starve the RGB panel DMA.
-struct AisItem {
-    dirty_rects::Rect rect;
-    int16_t pts[6];   // "N": x, y, width; target: bow, port, starboard
-    int16_t cx, cy;   // target centre, used for the selection brackets
-    ais_vector::Vector vector;  // drawn behind every symbol; included in rect
-    bool north, lost, selected;
-    ais::Motion motion;
-
-    bool operator==(const AisItem& o) const {
-        if (north != o.north || lost != o.lost || motion != o.motion
-            || selected != o.selected) return false;
-        if (memcmp(pts, o.pts, sizeof(pts)) != 0) return false;
-        if (!(vector == o.vector)) return false;
-        return !selected || (cx == o.cx && cy == o.cy);
-    }
-};
-static const size_t AIS_MAX_ITEMS = AIS_MAX_TARGETS + 1;
-static lv_color_t* a_static[NUM_SCREENS]      = {};
-static const AisRangePreset* a_static_range[NUM_SCREENS] = {};
-static uint16_t    a_static_bg[NUM_SCREENS]   = {};
-static AisItem*    a_items[NUM_SCREENS]       = {};
-static size_t      a_item_count[NUM_SCREENS]  = {};
-static AisItem*    g_ais_items_next = psram_array<AisItem>(AIS_MAX_ITEMS);
+static float         a_prev_cog[NUM_SCREENS]    = {NAN,NAN,NAN,NAN,NAN};
+static float         a_prev_sog[NUM_SCREENS]    = {NAN,NAN,NAN,NAN,NAN};
+static float         a_prev_hdg[NUM_SCREENS]    = {NAN,NAN,NAN,NAN,NAN};
+static float         a_prev_lat[NUM_SCREENS]    = {NAN,NAN,NAN,NAN,NAN};
+static float         a_prev_lon[NUM_SCREENS]    = {NAN,NAN,NAN,NAN,NAN};
 
 // ─── Vessel info box ──────────────────────────────────────────────────────────
 // Minimised to an "i" button by default. Open, it highlights one vessel, shows
@@ -114,12 +123,9 @@ static AisInfo   a_info[NUM_SCREENS]     = {};
 static bool      a_ui_dirty[NUM_SCREENS] = {};
 static ais_select::Plotted* a_plotted[NUM_SCREENS] = {};  // drawn vessels, nearest first
 static size_t    a_plotted_count[NUM_SCREENS] = {};
-static uint16_t* g_plot_src = psram_array<uint16_t>(AIS_MAX_TARGETS);  // plotted -> g_ais_draw
 static lv_point_t a_press_pt[NUM_SCREENS] = {};
 static lv_obj_t* a_swipe[NUM_SCREENS]    = {};  // the screen's swipe overlay
 static lv_obj_t* a_info_btn[NUM_SCREENS] = {};
-static lv_obj_t* a_zoom_in_btn[NUM_SCREENS] = {};
-static lv_obj_t* a_zoom_out_btn[NUM_SCREENS] = {};
 static lv_obj_t* a_card[NUM_SCREENS]     = {};
 static lv_obj_t* a_prev_btn[NUM_SCREENS] = {};
 static lv_obj_t* a_next_btn[NUM_SCREENS] = {};
@@ -128,9 +134,7 @@ static lv_obj_t* a_card_val[NUM_SCREENS][6] = {};
 static lv_obj_t* a_card_status[NUM_SCREENS] = {};
 static lv_obj_t* a_card_count[NUM_SCREENS]  = {};
 
-enum AisTouch { TOUCH_NONE, TOUCH_RADAR, TOUCH_INFO, TOUCH_CLOSE, TOUCH_PREV, TOUCH_NEXT,
-                TOUCH_ZOOM_IN, TOUCH_ZOOM_OUT };
-static const int AIS_BUTTON_SIZE = 44;
+enum AisTouch { TOUCH_NONE, TOUCH_RADAR, TOUCH_INFO, TOUCH_CLOSE, TOUCH_PREV, TOUCH_NEXT };
 static const int TAP_SLOP_PX = 15;  // more movement than this is a swipe, not a tap
 static const uint32_t TAP_BOUNCE_MS = 200;  // re-press sooner than this is contact bounce
 static const int TAP_HIT_PX  = 24;  // how close a tap must be to a vessel
@@ -182,142 +186,163 @@ static float bearing_deg(float lat1, float lon1, float lat2, float lon2) {
     return brg;
 }
 
-// Bresenham line on canvas
-static void canvas_line(lv_obj_t* canvas, int x0, int y0, int x1, int y1, lv_color_t col) {
-    int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
-    int dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
-    int err = dx + dy;
-    for (;;) {
-        if (x0 >= 0 && x0 < 480 && y0 >= 0 && y0 < 480)
-            canvas_plot_pixel(canvas, x0, y0, col);
-        if (x0 == x1 && y0 == y1) break;
-        int e2 = 2 * err;
-        if (e2 >= dy) { err += dy; x0 += sx; }
-        if (e2 <= dx) { err += dx; y0 += sy; }
+// Static shapes (LVGL keeps pointers to these; same for every screen)
+static lv_point_t xhair_v_pts[2] = {{0, 0}, {0, 2 * PLOT_RADIUS}};
+static lv_point_t xhair_h_pts[2] = {{0, 0}, {2 * PLOT_RADIUS, 0}};
+// Own ship: a diamond 16 wide and 2*OWN_SHIP_SIZE tall, pointing up
+static lv_point_t own_pts[5] = {{8, 0}, {16, OWN_SHIP_SIZE}, {8, 2 * OWN_SHIP_SIZE}, {0, OWN_SHIP_SIZE}, {8, 0}};
+// Selection corners: top-left, top-right, bottom-left, bottom-right
+static const int8_t bracket_sx[4] = {-1, 1, -1, 1};
+static const int8_t bracket_sy[4] = {-1, -1, 1, 1};
+static lv_point_t bracket_pts[4][3] = {
+    {{0, SELECT_ARM}, {0, 0}, {SELECT_ARM, 0}},
+    {{0, 0}, {SELECT_ARM, 0}, {SELECT_ARM, SELECT_ARM}},
+    {{0, 0}, {0, SELECT_ARM}, {SELECT_ARM, SELECT_ARM}},
+    {{0, SELECT_ARM}, {SELECT_ARM, SELECT_ARM}, {SELECT_ARM, 0}},
+};
+
+static lv_obj_t* make_line(lv_obj_t* parent, lv_color_t col, int width) {
+    lv_obj_t* l = lv_line_create(parent);
+    lv_obj_set_style_line_color(l, col, 0);
+    lv_obj_set_style_line_width(l, width, 0);
+    lv_obj_clear_flag(l, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    return l;
+}
+
+// Show/hide without invalidating when nothing changes
+static void set_shown(lv_obj_t* o, bool shown) {
+    if (!o) return;
+    bool hidden = lv_obj_has_flag(o, LV_OBJ_FLAG_HIDDEN);
+    if (hidden != shown) return;
+    if (shown) lv_obj_clear_flag(o, LV_OBJ_FLAG_HIDDEN);
+    else       lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
+}
+
+// Range rings (rebuilt only when the range changes)
+static void build_rings(int n, uint8_t range_id) {
+    for (int r = 0; r < AIS_MAX_RINGS; r++) {
+        if (a_ring[n][r]) { lv_obj_del(a_ring[n][r]); a_ring[n][r] = NULL; }
     }
-}
-
-// Draw a circle outline on canvas using pixel plotting
-static void canvas_circle(lv_obj_t* canvas, int cx, int cy, int radius, lv_color_t col) {
-    const int segments = 180;
-    for (int s = 0; s < segments; s++) {
-        float a = (360.0f * s / segments) * DEG_TO_RAD;
-        int px = cx + (int)(radius * cosf(a));
-        int py = cy + (int)(radius * sinf(a));
-        if (px >= 0 && px < 480 && py >= 0 && py < 480)
-            canvas_plot_pixel(canvas, px, py, col);
-    }
-}
-
-// lv_canvas_draw_text invalidates the whole canvas; suppress that so callers
-// can invalidate only the areas they repainted.
-static void canvas_text(lv_obj_t* canvas, int x, int y, int max_w,
-                        lv_color_t col, const char* txt) {
-    lv_draw_label_dsc_t dsc;
-    lv_draw_label_dsc_init(&dsc);
-    dsc.color = col;
-    dsc.font = &inter_16;
-    lv_disp_t* disp = lv_obj_get_disp(canvas);
-    bool was_enabled = lv_disp_is_invalidation_enabled(disp);
-    lv_disp_enable_invalidation(disp, false);
-    lv_canvas_draw_text(canvas, x, y, max_w, &dsc, txt);
-    lv_disp_enable_invalidation(disp, was_enabled);
-}
-
-// Background, range rings, crosshair and own ship: everything that stays put.
-static void ais_draw_static(lv_obj_t* canvas, const AisRangePreset* range, lv_color_t bg_col) {
-    lv_color_t* buf = (lv_color_t*)lv_canvas_get_img(canvas)->data;
-    std::fill_n(buf, 480 * 480, bg_col);
-
-    // Range rings (per-range count for clean round intervals)
-    int n_rings = range->ring_count;
+    int n_rings = ais_range_preset(range_id)->ring_count;
+    if (n_rings > AIS_MAX_RINGS) n_rings = AIS_MAX_RINGS;
     lv_color_t ring_col = lv_color_make(40, 80, 40);
-    for (int r = 1; r <= n_rings; r++)
-        canvas_circle(canvas, DISPLAY_CX, DISPLAY_CY, (PLOT_RADIUS * r) / n_rings, ring_col);
+    for (int r = 1; r <= n_rings; r++) {
+        int ring_r = (PLOT_RADIUS * r) / n_rings;
+        lv_obj_t* c = lv_obj_create(a_bg[n]);
+        lv_obj_remove_style_all(c);
+        lv_obj_set_size(c, ring_r * 2 + 1, ring_r * 2 + 1);
+        lv_obj_align(c, LV_ALIGN_CENTER, 0, 0);
+        lv_obj_set_style_radius(c, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_border_color(c, ring_col, 0);
+        lv_obj_set_style_border_width(c, 1, 0);
+        lv_obj_set_style_border_opa(c, LV_OPA_COVER, 0);
+        lv_obj_clear_flag(c, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_move_background(c);   // under the targets
+        a_ring[n][r - 1] = c;
+    }
+    a_ring_range[n] = range_id;
+}
 
-    // Cross hairs (N-S and E-W lines through centre)
-    lv_color_t xhair_col = lv_color_make(30, 60, 30);
-    for (int i = DISPLAY_CY - PLOT_RADIUS; i <= DISPLAY_CY + PLOT_RADIUS; i++)
-        canvas_plot_pixel(canvas, DISPLAY_CX, i, xhair_col);
-    for (int i = DISPLAY_CX - PLOT_RADIUS; i <= DISPLAY_CX + PLOT_RADIUS; i++)
-        canvas_plot_pixel(canvas, i, DISPLAY_CY, xhair_col);
+// Show a target's movement vector, moving its line objects only when it changed
+static void set_vector(int n, int t, const ais_vector::Vector& v) {
+    lv_obj_t* ln = a_vec_line[n][t];
+    lv_obj_t* mk = a_vec_mark[n][t];
+    if (v == a_vec[n][t]) return;
+    a_vec[n][t] = v;
+    lv_obj_invalidate(ln);   // clear the old line and marker
+    lv_obj_invalidate(mk);
+    set_shown(ln, v.shown);
+    int marks = v.end == ais_vector::End::Tick ? 2 : v.end == ais_vector::End::Chevron ? 3 : 0;
+    set_shown(mk, v.shown && marks > 0);
+    if (!v.shown) return;
+    int mx = std::min(v.x1, v.x2), my = std::min(v.y1, v.y2);
+    a_vec_pts[n][t][0] = {(lv_coord_t)(v.x1 - mx), (lv_coord_t)(v.y1 - my)};
+    a_vec_pts[n][t][1] = {(lv_coord_t)(v.x2 - mx), (lv_coord_t)(v.y2 - my)};
+    lv_line_set_points(ln, a_vec_pts[n][t], 2);
+    lv_obj_set_pos(ln, mx, my);
+    if (!marks) return;
+    mx = v.mx[0]; my = v.my[0];
+    for (int i = 1; i < marks; ++i) { mx = std::min<int>(mx, v.mx[i]); my = std::min<int>(my, v.my[i]); }
+    for (int i = 0; i < marks; ++i)
+        a_mark_pts[n][t][i] = {(lv_coord_t)(v.mx[i] - mx), (lv_coord_t)(v.my[i] - my)};
+    lv_line_set_points(mk, a_mark_pts[n][t], marks);
+    lv_obj_set_pos(mk, mx, my);
+}
 
-    // Own ship (centre, pointing up in head-up mode)
-    lv_color_t own_col = lv_color_make(255, 255, 255);
-    for (int dy = -OWN_SHIP_SIZE; dy <= OWN_SHIP_SIZE; dy++) {
-        int half_w = (OWN_SHIP_SIZE - abs(dy)) * 6 / 10;
-        for (int dx = -half_w; dx <= half_w; dx++) {
-            if (abs(dx) == half_w || dy == -OWN_SHIP_SIZE || dy == OWN_SHIP_SIZE)
-                canvas_plot_pixel(canvas, DISPLAY_CX + dx, DISPLAY_CY + dy, own_col);
-        }
+// ─── Range buttons ───────────────────────────────────────────────────────────
+extern bool save_screen_config_now(int s);
+extern void tap_reset_ignore_press();
+
+// Dim a button at the end of the range list
+static void ais_zoom_update(int n) {
+    uint8_t range = screen_configs[n].graph_time_range;
+    for (int plus = 0; plus < 2; ++plus) {
+        lv_obj_t* b = a_zoom_btn[n][plus];
+        if (!b) continue;
+        if (ais_range_step(range, plus) != range) lv_obj_clear_state(b, LV_STATE_DISABLED);
+        else lv_obj_add_state(b, LV_STATE_DISABLED);
     }
 }
 
-static ais_vector::Plot ais_vector_plot(float range_m, float rotation_deg, uint8_t range_id) {
-    return {DISPLAY_CX, DISPLAY_CY, PLOT_RADIUS, range_m, rotation_deg,
-            (float)ais_vector::horizon(range_id).seconds, TARGET_SIZE};
-}
-
-// Vectors are drawn before all symbols. Own ship lives in the cached layer, so
-// skip its outline and interior here to keep it in front of crossing vectors.
-static void ais_draw_vector(lv_obj_t* canvas, const ais_vector::Plot& plot, const AisItem& it) {
-    if (it.north || !it.vector.shown) return;
-    lv_color_t col = motion_color(it.motion);
-    ais_vector::raster(plot, it.vector, [&](int x, int y) {
-        int dx = abs(x - DISPLAY_CX), dy = abs(y - DISPLAY_CY);
-        if (dy <= OWN_SHIP_SIZE && dx <= (OWN_SHIP_SIZE - dy) * 6 / 10) return;
-        canvas_plot_pixel(canvas, x, y, col);
-    });
-}
-
-static void ais_draw_item(lv_obj_t* canvas, const AisItem& it) {
-    if (it.north) {
-        canvas_text(canvas, it.pts[0], it.pts[1], it.pts[2], lv_color_make(255, 50, 50), "N");
+// + zooms in (smaller range), - zooms out (bigger range)
+static void zoom_btn_cb(lv_event_t* e) {
+    lv_event_code_t code = lv_event_get_code(e);
+    int v = (int)(intptr_t)lv_event_get_user_data(e);
+    int n = v / 2, plus = v % 2;
+    if (n < 0 || n >= NUM_SCREENS) return;
+    // A press right after this button's last release is contact bounce, not
+    // another step (same rule as the radar and info box touches).
+    static uint32_t last_release_ms[NUM_SCREENS][2] = {};
+    static bool press_ok[NUM_SCREENS][2] = {};
+    uint32_t now = millis();
+    if (code == LV_EVENT_PRESSED) {
+        tap_reset_ignore_press();   // not a brightness tap
+        press_ok[n][plus] = (now - last_release_ms[n][plus]) >= TAP_BOUNCE_MS;
         return;
     }
-    // Lost targets (no position for 6 min) are drawn orange until removed.
-    lv_color_t col = it.lost ? col_lost() : motion_color(it.motion);
-    canvas_line(canvas, it.pts[0], it.pts[1], it.pts[2], it.pts[3], col);
-    canvas_line(canvas, it.pts[2], it.pts[3], it.pts[4], it.pts[5], col);
-    canvas_line(canvas, it.pts[4], it.pts[5], it.pts[0], it.pts[1], col);
-    if (!it.selected) return;
-    // Corner brackets, two pixels thick, drawn inwards.
-    const int L = 6;
-    for (int sx = -1; sx <= 1; sx += 2) {
-        for (int sy = -1; sy <= 1; sy += 2) {
-            int x = it.cx + sx * SELECT_BOX, y = it.cy + sy * SELECT_BOX;
-            for (int k = 0; k < 2; ++k) {
-                canvas_line(canvas, x, y - sy * k, x - sx * L, y - sy * k, col_highlight());
-                canvas_line(canvas, x - sx * k, y, x - sx * k, y - sy * L, col_highlight());
-            }
-        }
-    }
+    if (code == LV_EVENT_RELEASED) { last_release_ms[n][plus] = now; return; }
+    if (code != LV_EVENT_CLICKED || !press_ok[n][plus]) return;
+    uint8_t idx = screen_configs[n].graph_time_range;
+    uint8_t nidx = ais_range_step(idx, plus);
+    if (nidx == idx) return;
+    screen_configs[n].graph_time_range = nidx;
+    ais_zoom_update(n);
+    a_last_redraw[n] = 0;   // update the plot on the next pass
+    g_range_save_screen = n;
+    g_range_save_at = millis() + AIS_RANGE_SAVE_LATEST_MS;
+    g_range_retry_at = 0;
+    Serial.printf("[AIS] range -> %s (screen %d)\n", ais_range_preset(nidx)->label, n + 1);
+}
+
+static lv_obj_t* make_zoom_btn(int n, int plus) {
+    // Top right, above each other: the bottom right corner has the info button
+    const int x = 480 - 8 - display_button::SIZE;
+    const int y = plus ? 8 : 8 + display_button::SIZE + display_button::GAP;
+    lv_obj_t* b = display_button::create(a_bg[n], x, y, plus ? "+" : "-", &inter_24);
+    lv_obj_add_event_cb(b, zoom_btn_cb, LV_EVENT_ALL, (void*)(intptr_t)(n * 2 + plus));
+    return b;
+}
+
+// Called from loop(): saves a range changed on the display once its screen is
+// left (or after AIS_RANGE_SAVE_LATEST_MS)
+void ais_display_poll() {
+    if (g_range_save_screen < 0) return;
+    bool left = ui_get_current_screen() != g_range_save_screen + 1;   // 1-based
+    if (!left && (long)(millis() - g_range_save_at) < 0) return;
+    if (g_range_retry_at && (long)(millis() - g_range_retry_at) < 0) return;
+    int s = g_range_save_screen;
+    if (save_screen_config_now(s)) { g_range_save_screen = -1; g_range_retry_at = 0; }
+    else g_range_retry_at = millis() + 5000;   // try again shortly
 }
 
 // ─── Info box ─────────────────────────────────────────────────────────────────
 static void ais_info_show(int n) {
     bool open = a_info[n].open;
-    auto show = [](lv_obj_t* o, bool on) {
-        if (!o) return;
-        if (on) lv_obj_clear_flag(o, LV_OBJ_FLAG_HIDDEN);
-        else    lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
-    };
-    show(a_info_btn[n], !open);
-    show(a_card[n], open);
+    set_shown(a_info_btn[n], !open);
+    set_shown(a_card[n], open);
     bool arrows = open && a_plotted_count[n] > 1;
-    show(a_prev_btn[n], arrows);
-    show(a_next_btn[n], arrows);
-}
-
-static void ais_zoom_update(int n) {
-    const uint8_t range = screen_configs[n].graph_time_range;
-    auto enable = [](lv_obj_t* button, bool enabled) {
-        if (!button) return;
-        if (enabled) lv_obj_clear_state(button, LV_STATE_DISABLED);
-        else lv_obj_add_state(button, LV_STATE_DISABLED);
-    };
-    enable(a_zoom_in_btn[n], ais_range_step(range, true) != range);
-    enable(a_zoom_out_btn[n], ais_range_step(range, false) != range);
+    set_shown(a_prev_btn[n], arrows);
+    set_shown(a_next_btn[n], arrows);
 }
 
 static void ais_tap(int n, int role, lv_point_t p) {
@@ -325,17 +350,6 @@ static void ais_tap(int n, int role, lv_point_t p) {
     const ais_select::Plotted* list = a_plotted[n];
     size_t count = list ? a_plotted_count[n] : 0;
     switch (role) {
-        case TOUCH_ZOOM_IN:
-        case TOUCH_ZOOM_OUT: {
-            uint8_t previous = screen_configs[n].graph_time_range;
-            uint8_t next = ais_range_step(previous, role == TOUCH_ZOOM_IN);
-            if (next == previous || !save_ais_range(n, next)) return;
-            ais_zoom_update(n);
-            canvas_label_if_changed(a_range_lbl[n], ais_range_preset(next)->label);
-            canvas_label_if_changed(a_vect_lbl[n], ais_vector::horizon(next).label);
-            a_force_redraw[n] = true;
-            break;
-        }
         case TOUCH_INFO:
             s.open = true;
             s.mmsi = 0;
@@ -384,6 +398,7 @@ static void ais_touch_cb(lv_event_t* e) {
     static bool press_ok[NUM_SCREENS] = {false};
     uint32_t now = millis();
     if (code == LV_EVENT_PRESSED) {
+        if (role != TOUCH_RADAR) tap_reset_ignore_press();   // a button, not a brightness tap
         a_press_pt[n] = p;
         press_ok[n] = (now - last_release_ms[n]) >= TAP_BOUNCE_MS;
     } else {
@@ -402,37 +417,22 @@ static void ais_touchable(lv_obj_t* obj, int n, int role) {
     lv_obj_add_event_cb(obj, ais_touch_cb, LV_EVENT_ALL, (void*)(intptr_t)((n << 8) | role));
 }
 
-static lv_obj_t* ais_round_btn(lv_obj_t* parent, int n, int role, int x, int y, int size,
+static lv_obj_t* ais_round_btn(lv_obj_t* parent, int n, int role, int x, int y,
                                const char* text, const lv_font_t* font) {
-    lv_obj_t* btn = lv_obj_create(parent);
-    lv_obj_remove_style_all(btn);
-    lv_obj_set_size(btn, size, size);
-    lv_obj_set_pos(btn, x, y);
-    lv_obj_set_style_radius(btn, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(btn, lv_color_make(20, 40, 60), 0);
-    lv_obj_set_style_bg_opa(btn, LV_OPA_90, 0);
-    lv_obj_set_style_border_color(btn, lv_color_make(70, 110, 150), 0);
-    lv_obj_set_style_border_width(btn, 2, 0);
-    lv_obj_set_style_opa(btn, LV_OPA_40, LV_STATE_DISABLED);
-    lv_obj_set_ext_click_area(btn, 8);
+    lv_obj_t* btn = display_button::create(parent, x, y, text, font);
     ais_touchable(btn, n, role);
-    lv_obj_t* lbl = lv_label_create(btn);
-    lv_label_set_text(lbl, text);
-    lv_obj_set_style_text_font(lbl, font, 0);
-    lv_obj_set_style_text_color(lbl, lv_color_make(220, 235, 250), 0);
-    lv_obj_center(lbl);
     return btn;
 }
 
 static void ais_info_create(int n) {
     const lv_color_t key_col = lv_color_make(140, 170, 200);
 
-    a_info_btn[n] = ais_round_btn(a_bg[n], n, TOUCH_INFO, 480 - 52, 480 - 52, AIS_BUTTON_SIZE, "i", &inter_24);
-    a_zoom_in_btn[n] = ais_round_btn(a_bg[n], n, TOUCH_ZOOM_IN, 480 - 52, 8, AIS_BUTTON_SIZE, "+", &inter_24);
-    a_zoom_out_btn[n] = ais_round_btn(a_bg[n], n, TOUCH_ZOOM_OUT, 480 - 52, 68, AIS_BUTTON_SIZE, "-", &inter_24);
-    ais_zoom_update(n);
-    a_prev_btn[n] = ais_round_btn(a_bg[n], n, TOUCH_PREV, 6, 220, 40, LV_SYMBOL_LEFT, LV_FONT_DEFAULT);
-    a_next_btn[n] = ais_round_btn(a_bg[n], n, TOUCH_NEXT, 434, 220, 40, LV_SYMBOL_RIGHT, LV_FONT_DEFAULT);
+    const int edge = 480 - 8 - display_button::SIZE;
+    const int mid = 240 - display_button::SIZE / 2;
+    a_info_btn[n] = ais_round_btn(a_bg[n], n, TOUCH_INFO, edge, edge, "i", &inter_24);
+    a_prev_btn[n] = ais_round_btn(a_bg[n], n, TOUCH_PREV, 6, mid, LV_SYMBOL_LEFT, LV_FONT_DEFAULT);
+    a_next_btn[n] = ais_round_btn(a_bg[n], n, TOUCH_NEXT, 480 - 6 - display_button::SIZE, mid,
+                                  LV_SYMBOL_RIGHT, LV_FONT_DEFAULT);
 
     lv_obj_t* card = a_card[n] = lv_obj_create(a_bg[n]);
     lv_obj_remove_style_all(card);
@@ -457,7 +457,7 @@ static void ais_info_create(int n) {
     lv_label_set_long_mode(a_card_title[n], LV_LABEL_LONG_DOT);
     lv_obj_set_width(a_card_title[n], 156);
 
-    ais_round_btn(card, n, TOUCH_CLOSE, 180, 6, AIS_BUTTON_SIZE, "x", &inter_24);
+    ais_round_btn(card, n, TOUCH_CLOSE, 180, 6, "x", &inter_24);
 
     static const char* const keys[6] = {"RANGE", "SOG", "CPA", "BEARING", "COG", "TCPA"};
     for (int i = 0; i < 6; ++i) {
@@ -503,7 +503,7 @@ static void ais_card_update(int n, int sel, int rank, int count, float own_lat, 
     if (sel >= 0) {
         const AisDrawTarget& t = g_ais_draw[sel];
         title = t.name[0] ? t.name : "Unnamed vessel";
-        float dist_m = haversine_m(own_lat, own_lon, t.lat, t.lon);
+        float dist_m = t.dist_m;
         float brg = bearing_deg(own_lat, own_lon, t.lat, t.lon);
         fmt_range(v[0], sizeof(v[0]), dist_m);
         fmt_speed(v[1], sizeof(v[1]), t.sog);
@@ -522,7 +522,8 @@ static void ais_card_update(int n, int sel, int rank, int count, float own_lat, 
     canvas_label_if_changed(a_card_title[n], title);
     for (int i = 0; i < 6; ++i) canvas_label_if_changed(a_card_val[n][i], v[i]);
     canvas_label_if_changed(a_card_status[n], status);
-    lv_obj_set_style_text_color(a_card_status[n], status_col, 0);
+    if (lv_obj_get_style_text_color(a_card_status[n], 0).full != status_col.full)
+        lv_obj_set_style_text_color(a_card_status[n], status_col, 0);
     canvas_label_if_changed(a_card_count[n], count_txt);
 }
 
@@ -532,7 +533,8 @@ void ais_display_create(int n) {
     ais_display_destroy(n);
 
     if (!g_ais_mutex) g_ais_mutex = xSemaphoreCreateMutex();
-    if (!g_ais_mutex || !g_ais_store.capacity() || !g_ais_draw || !g_ais_items_next) {
+    if (!g_ais_mutex || !g_ais_store.capacity() || !g_ais_draw || !a_tgt_line || !a_tgt_name
+        || !a_tgt_col || !a_tgt_pts || !a_vec_line || !a_vec_mark || !a_vec || !a_vec_pts || !a_mark_pts) {
         Serial.println("[AIS] target store, snapshot or mutex allocation failed");
         return;
     }
@@ -573,27 +575,73 @@ void ais_display_create(int n) {
     lv_obj_set_style_bg_color(a_bg[n], bg_col, 0);
     lv_obj_set_style_bg_opa(a_bg[n], LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(a_bg[n], 0, 0);
+    lv_obj_set_style_radius(a_bg[n], 0, 0);
     lv_obj_set_style_pad_all(a_bg[n], 0, 0);
     lv_obj_clear_flag(a_bg[n], LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_flag(a_bg[n], LV_OBJ_FLAG_FLOATING);  // Ignore parent layout
 
-    // Canvas for radar plot (allocated in PSRAM)
-    size_t buf_size = LV_CANVAS_BUF_SIZE_TRUE_COLOR(480, 480);
-    a_cbuf[n] = (lv_color_t*)heap_caps_malloc(buf_size, MALLOC_CAP_SPIRAM);
-    if (a_cbuf[n]) {
-        a_canvas[n] = lv_canvas_create(a_bg[n]);
-        lv_canvas_set_buffer(a_canvas[n], a_cbuf[n], 480, 480, LV_IMG_CF_TRUE_COLOR);
-        lv_obj_set_pos(a_canvas[n], 0, 0);
-        ais_touchable(a_canvas[n], n, TOUCH_RADAR);  // tap a vessel to select it
-        lv_canvas_fill_bg(a_canvas[n], bg_col, LV_OPA_COVER);
-    } else {
-        Serial.println("[AIS] PSRAM alloc failed for canvas buffer");
+    // Transparent layer for tapping a vessel to select it. Nothing on the plot
+    // is clickable, so the buttons and card made later sit above it.
+    a_touch[n] = lv_obj_create(a_bg[n]);
+    lv_obj_remove_style_all(a_touch[n]);
+    lv_obj_set_size(a_touch[n], 480, 480);
+    lv_obj_set_pos(a_touch[n], 0, 0);
+    ais_touchable(a_touch[n], n, TOUCH_RADAR);
+
+    // Cross hairs through the centre
+    lv_color_t xhair_col = lv_color_make(30, 60, 30);
+    lv_obj_t* xv = make_line(a_bg[n], xhair_col, 1);
+    lv_line_set_points(xv, xhair_v_pts, 2);
+    lv_obj_set_pos(xv, DISPLAY_CX, DISPLAY_CY - PLOT_RADIUS);
+    lv_obj_t* xh = make_line(a_bg[n], xhair_col, 1);
+    lv_line_set_points(xh, xhair_h_pts, 2);
+    lv_obj_set_pos(xh, DISPLAY_CX - PLOT_RADIUS, DISPLAY_CY);
+
+    // Movement vectors, behind own ship and every target symbol
+    for (int t = 0; t < AIS_MAX_DRAWN; t++) {
+        a_vec_line[n][t] = make_line(a_bg[n], col_moving(), 1);
+        a_vec_mark[n][t] = make_line(a_bg[n], col_moving(), 1);
+        lv_obj_add_flag(a_vec_line[n][t], LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(a_vec_mark[n][t], LV_OBJ_FLAG_HIDDEN);
+        memset(&a_vec[n][t], 0, sizeof(a_vec[n][t]));
     }
-    a_static[n] = (lv_color_t*)heap_caps_malloc(buf_size, MALLOC_CAP_SPIRAM);
-    a_items[n] = (AisItem*)heap_caps_malloc(sizeof(AisItem) * AIS_MAX_ITEMS, MALLOC_CAP_SPIRAM);
-    a_item_count[n] = 0;
-    if (!a_static[n] || !a_items[n])
-        Serial.println("[AIS] PSRAM alloc failed for partial repaint; using full redraws");
+
+    // Own ship (centre, pointing up)
+    lv_obj_t* own = make_line(a_bg[n], lv_color_white(), 2);
+    lv_line_set_points(own, own_pts, 5);
+    lv_obj_set_pos(own, DISPLAY_CX - 8, DISPLAY_CY - OWN_SHIP_SIZE);
+
+    // North marker (moved round the plot as the boat turns)
+    a_north[n] = lv_label_create(a_bg[n]);
+    lv_label_set_text(a_north[n], "N");
+    lv_obj_set_style_text_font(a_north[n], &inter_16, 0);
+    lv_obj_set_style_text_color(a_north[n], lv_color_make(255, 50, 50), 0);
+    lv_obj_set_align(a_north[n], LV_ALIGN_CENTER);
+    lv_obj_set_pos(a_north[n], 0, -(PLOT_RADIUS + 12));
+
+    // Target triangles and names, hidden until used
+    lv_color_t tgt_col  = motion_color(ais::Motion::Unconfirmed);
+    lv_color_t name_col = lv_color_make(0, 150, 220);
+    for (int t = 0; t < AIS_MAX_DRAWN; t++) {
+        a_tgt_line[n][t] = make_line(a_bg[n], tgt_col, 2);
+        a_tgt_col[n][t] = tgt_col.full;
+        lv_obj_add_flag(a_tgt_line[n][t], LV_OBJ_FLAG_HIDDEN);
+        memset(a_tgt_pts[n][t], 0, sizeof(a_tgt_pts[n][t]));
+        lv_obj_t* nm = lv_label_create(a_bg[n]);
+        lv_label_set_text(nm, "");
+        lv_obj_set_style_text_font(nm, &inter_16, 0);
+        lv_obj_set_style_text_color(nm, name_col, 0);
+        lv_obj_set_align(nm, LV_ALIGN_TOP_MID);
+        lv_obj_add_flag(nm, LV_OBJ_FLAG_HIDDEN);
+        a_tgt_name[n][t] = nm;
+    }
+
+    // Yellow corner brackets round the selected vessel
+    for (int c = 0; c < 4; ++c) {
+        a_bracket[n][c] = make_line(a_bg[n], col_highlight(), 2);
+        lv_line_set_points(a_bracket[n][c], bracket_pts[c], 3);
+        lv_obj_add_flag(a_bracket[n][c], LV_OBJ_FLAG_HIDDEN);
+    }
 
     // Info labels — using inter_16 (project's custom font)
     auto make_label = [&](lv_obj_t*& lbl, const char* txt, lv_color_t col,
@@ -609,9 +657,14 @@ void ais_display_create(int n) {
     lv_color_t grey  = lv_color_make(200, 200, 200);
     make_label(a_range_lbl[n], "",        green, LV_ALIGN_TOP_LEFT,     8,   8);
     make_label(a_vect_lbl[n],  "",        green, LV_ALIGN_TOP_LEFT,     8,  28);
-    make_label(a_tgt_lbl[n],   "TGT: 0", green, LV_ALIGN_TOP_RIGHT,  -68,  8);
+    make_label(a_tgt_lbl[n],   "TGT: 0", green, LV_ALIGN_TOP_RIGHT,  -64,  8);
     make_label(a_cog_lbl[n],   "COG ---", grey,  LV_ALIGN_BOTTOM_LEFT,  8, -28);
     make_label(a_sog_lbl[n],   "SOG ---", grey,  LV_ALIGN_BOTTOM_LEFT,  8,  -8);
+
+    // Range buttons, top right
+    a_zoom_btn[n][0] = make_zoom_btn(n, 0);
+    a_zoom_btn[n][1] = make_zoom_btn(n, 1);
+    ais_zoom_update(n);
 
     // The screen's swipe overlay: a full-screen clickable plain object made by
     // ui_ScreenN.c. Our touch objects forward to it so swipes still work.
@@ -629,54 +682,56 @@ void ais_display_create(int n) {
         }
     }
     if (!a_swipe[n]) Serial.println("[AIS] swipe overlay not found");
-    a_plotted[n] = psram_array<ais_select::Plotted>(AIS_MAX_TARGETS);
+    a_plotted[n] = psram_array<ais_select::Plotted>(AIS_MAX_DRAWN);
     a_plotted_count[n] = 0;
     ais_info_create(n);
 
-    // Force a full redraw on the next update call — prevents rings from
-    // staying missing after a destroy+create cycle (visual apply after save).
-    a_last_redraw[n]    = 0;
-    a_visual_gate[n]    = {};
-    a_force_redraw[n]   = true;
+    // Force a full update on the next update call (after a destroy+create,
+    // e.g. when the screen's settings are saved).
+    a_ring_range[n] = -1;
+    a_last_redraw[n] = 0;
+    a_visual_gate[n] = {};
+    a_prev_cog[n] = a_prev_sog[n] = a_prev_hdg[n] = NAN;
+    a_prev_lat[n] = a_prev_lon[n] = NAN;
 
     Serial.printf("[AIS] Display created on screen %d\n", n);
 }
 
-// ─── Public: Update (redraw radar plot) ──────────────────────────────────────
+// ─── Public: Update ──────────────────────────────────────────────────────────
 void ais_display_update(int n, float own_lat, float own_lon,
                         float own_cog, float own_sog, float own_hdg) {
     if (n < 0 || n >= NUM_SCREENS) return;
-    if (!a_canvas[n] || !a_cbuf[n]) return;
+    if (!a_bg[n]) return;
 
     uint32_t now = millis();
     if (!a_visual_gate[n].due(now)) return;
     a_visual_gate[n].commit(now);
 
-    char nav_text[24];
-    char sog_text[16];
-    fmt_speed(sog_text, sizeof(sog_text), own_sog);
-    snprintf(nav_text, sizeof(nav_text), isfinite(own_sog) ? "SOG %s" : "SOG ---", sog_text);
-    canvas_label_if_changed(a_sog_lbl[n], nav_text);
-    if (isnan(own_cog)) snprintf(nav_text, sizeof(nav_text), "COG ---");
-    else snprintf(nav_text, sizeof(nav_text), "COG %03.0f\xc2\xb0", own_cog);
-    canvas_label_if_changed(a_cog_lbl[n], nav_text);
+    // Range from config (repurpose graph_time_range field)
+    uint8_t range_id = screen_configs[n].graph_time_range;
+    const AisRangePreset* range = ais_range_preset(range_id);
+    float range_m = range->nautical_miles * AIS_NM_TO_METRES;
 
-    float ref_hdg = isnan(own_hdg) ? own_cog : own_hdg;
-    display_refresh::AisPlot plot = {
-        own_lat, own_lon, ref_hdg, screen_configs[n].graph_time_range
-    };
-    bool own_changed = plot.differs(a_prev_plot[n]);
-    // CPA/TCPA depend on own COG/SOG; refresh the card when they change. The
-    // radar items stay the same, so the repaint below has nothing to redraw.
+    // Only update when something on the plot changed: target data, own
+    // course/speed, or own position by more than about a pixel. At most once
+    // a second, plus every 30 s. Taps on the display update straight away.
+    bool own_moved = (isnan(own_lat) != isnan(a_prev_lat[n]))
+                  || (!isnan(own_lat) && !isnan(own_lon) && !isnan(a_prev_lon[n]) &&
+                      haversine_m(own_lat, own_lon, a_prev_lat[n], a_prev_lon[n]) > range_m / PLOT_RADIUS);
+    bool own_changed = own_moved
+                     || display_refresh::angle_changed(own_cog, a_prev_cog[n])
+                     || display_refresh::angle_changed(own_hdg, a_prev_hdg[n])
+                     || (isnan(own_sog) != isnan(a_prev_sog[n]))
+                     || (!isnan(own_sog) && fabsf(own_sog - a_prev_sog[n]) > 0.05f);
+    // CPA/TCPA depend on own COG/SOG; refresh the card when they change
     display_refresh::OwnVelocity vel = {own_cog, own_sog};
     bool card_stale = a_info[n].open && vel.differs(a_card_vel[n]);
 
-    // Snapshot targets first. If the lock is busy, keep the previous frame
-    // and try again on the next call instead of drawing an empty radar.
+    // Snapshot targets. If the lock is busy, keep the current plot and try
+    // again on the next call.
     if (!g_ais_mutex || !xSemaphoreTake(g_ais_mutex, pdMS_TO_TICKS(20))) return;
     now = millis();
     g_ais_store.prune(now);
-    unsigned long since = now - a_last_redraw[n];
     int lost_count = 0;
     for (size_t t = 0; t < g_ais_store.capacity(); ++t) {
         const ais::Target& target = g_ais_store.at(t);
@@ -685,8 +740,11 @@ void ais_display_update(int n, float own_lat, float own_lon,
     }
     bool targets_changed = g_ais_store.revision() != a_prev_revision[n]
                         || lost_count != a_prev_lost_count[n];
-    if (!a_force_redraw[n] && !a_ui_dirty[n] && !own_changed && !card_stale
-        && !(targets_changed && since >= 1000)) {
+    unsigned long since = now - a_last_redraw[n];
+    bool force = a_last_redraw[n] == 0 || a_ui_dirty[n];
+    bool due = force || since >= 30000
+            || ((targets_changed || own_changed || card_stale) && since >= 1000);
+    if (!due) {
         xSemaphoreGive(g_ais_mutex);
         return;
     }
@@ -708,97 +766,107 @@ void ais_display_update(int n, float own_lat, float own_lon,
     }
     xSemaphoreGive(g_ais_mutex);
 
-    bool force = a_force_redraw[n];
-    a_last_redraw[n]    = now;
-    a_prev_plot[n]      = plot;
-    a_prev_revision[n]  = revision;
+    a_last_redraw[n] = now ? now : 1;
+    a_prev_revision[n]   = revision;
     a_prev_lost_count[n] = lost_count;
-    a_force_redraw[n]   = false;
-    a_ui_dirty[n]       = false;
+    a_ui_dirty[n] = false;
+    a_prev_cog[n] = own_cog;
+    a_prev_sog[n] = own_sog;
+    a_prev_hdg[n] = own_hdg;
+    a_prev_lat[n] = own_lat;
+    a_prev_lon[n] = own_lon;
 
     uint32_t render_start = (uint32_t)esp_timer_get_time();
-    // Range from config (repurpose graph_time_range field)
-    const AisRangePreset* range = ais_range_preset(screen_configs[n].graph_time_range);
-    float range_m = range->nautical_miles * AIS_NM_TO_METRES;
+    if (range_id != a_ring_range[n]) build_rings(n, range_id);
 
-    lv_color_t bg_col = parse_color(screen_configs[n].number_bg_color[0]
-                                     ? screen_configs[n].number_bg_color : "#001020");
+    // Head-up: rotate by heading, falling back to COG
+    float ref_hdg = isnan(own_hdg) ? own_cog : own_hdg;
+    float rot = isnan(ref_hdg) ? 0.0f : ref_hdg;
 
-    // ── Dynamic items: "N" first, then targets, in drawing order ────────────
-    AisItem* items = g_ais_items_next;
-    size_t item_count = 0;
-    const lv_coord_t line_h = lv_font_get_line_height(&inter_16);
-
-    // North indicator, rotated by heading for head-up.
-    float north_angle = isnan(ref_hdg) ? 0.0f : -ref_hdg;
-    float na_rad = north_angle * DEG_TO_RAD;
-    int nx = DISPLAY_CX + (int)((PLOT_RADIUS + 12) * sinf(na_rad));
-    int ny = DISPLAY_CY - (int)((PLOT_RADIUS + 12) * cosf(na_rad));
+    // ── North marker ─────────────────────────────────────────────────────────
     {
-        lv_point_t n_sz;
-        lv_txt_get_size(&n_sz, "N", &inter_16, 0, 0, 30, LV_TEXT_FLAG_NONE);
-        AisItem& it = items[item_count++];
-        memset(&it, 0, sizeof(it));
-        it.north = true;
-        it.pts[0] = nx - n_sz.x / 2;
-        it.pts[1] = ny - n_sz.y / 2;
-        it.pts[2] = n_sz.x + 2;
-        it.rect = {it.pts[0] - 2, it.pts[1] - 2,
-                   it.pts[0] + it.pts[2] + 1, it.pts[1] + line_h + 1};
+        float na = -rot * DEG_TO_RAD;
+        int nx = (int)((PLOT_RADIUS + 12) * sinf(na));
+        int ny = -(int)((PLOT_RADIUS + 12) * cosf(na));
+        lv_obj_set_pos(a_north[n], nx, ny);   // only redraws if it moved
     }
 
-    // ── AIS targets ──────────────────────────────────────────────────────────
-    int visible_count = 0;
+    // ── Targets in range, nearest first; the nearest AIS_MAX_DRAWN are drawn ─
+    bool have_own = !isnan(own_lat) && !isnan(own_lon);
+    int in_range = 0, visible_count = 0;
+    for (int t = 0; t < draw_count && have_own; t++) {
+        AisDrawTarget& tgt = g_ais_draw[t];
+        float dist_m = haversine_m(own_lat, own_lon, tgt.lat, tgt.lon);
+        float fraction;
+        if (!ais_range_project(dist_m, range_m, &fraction)) continue;
+        tgt.dist_m = dist_m;
+        if (!tgt.lost) visible_count++;
+        g_ais_draw[in_range++] = tgt;   // compact in place (in_range <= t)
+    }
+    std::sort(g_ais_draw, g_ais_draw + in_range,
+              [](const AisDrawTarget& a, const AisDrawTarget& b) { return a.dist_m < b.dist_m; });
+    int shown = std::min(in_range, AIS_MAX_DRAWN);
+
     ais_select::Plotted* plotted = a_plotted[n];
     size_t plot_count = 0;
-    float ref_rot = isnan(ref_hdg) ? 0.0f : ref_hdg;  // head-up uses heading, falls back to COG
-    const ais_vector::Plot vector_plot =
-        ais_vector_plot(range_m, ref_rot, screen_configs[n].graph_time_range);
-    for (int t = 0; t < draw_count && !isnan(own_lat) && !isnan(own_lon); t++) {
-        const AisDrawTarget& tgt = g_ais_draw[t];
-        float dist_m = haversine_m(own_lat, own_lon, tgt.lat, tgt.lon);
-        float range_fraction;
-        if (!ais_range_project(dist_m, range_m, &range_fraction)) continue;
-
-        float brg = bearing_deg(own_lat, own_lon, tgt.lat, tgt.lon);
-        float rel_rad = (brg - ref_rot) * DEG_TO_RAD;
-        float r_px = range_fraction * PLOT_RADIUS;
+    const ais_vector::Plot vector_plot = {DISPLAY_CX, DISPLAY_CY, PLOT_RADIUS, range_m, rot,
+                                          (float)ais_vector::horizon(range_id).seconds, TARGET_SIZE};
+    static const ais_vector::Vector no_vector = {};
+    for (int t = 0; t < AIS_MAX_DRAWN; t++) {
+        lv_obj_t* ln = a_tgt_line[n][t];
+        if (t >= shown) {
+            set_shown(ln, false);
+            set_vector(n, t, no_vector);
+            continue;
+        }
+        const AisDrawTarget& tg = g_ais_draw[t];
+        float brg = bearing_deg(own_lat, own_lon, tg.lat, tg.lon);
+        float rel_rad = (brg - rot) * DEG_TO_RAD;
+        float r_px = (tg.dist_m / range_m) * PLOT_RADIUS;
         int tx = DISPLAY_CX + (int)(r_px * sinf(rel_rad));
         int ty = DISPLAY_CY - (int)(r_px * cosf(rel_rad));
 
-        // Target COG relative to screen (head-up)
-        float ta = ((isfinite(tgt.cog) ? tgt.cog : 0.0f) - ref_rot) * DEG_TO_RAD;
-
-        AisItem& it = items[item_count++];
-        memset(&it, 0, sizeof(it));
-        it.lost = tgt.lost;
-        it.motion = tgt.motion;
-        it.cx = tx;
-        it.cy = ty;
-        // Bow, port, starboard
-        it.pts[0] = tx + (int)(TARGET_SIZE * sinf(ta));
-        it.pts[1] = ty - (int)(TARGET_SIZE * cosf(ta));
-        it.pts[2] = tx + (int)(TARGET_SIZE * 0.5f * sinf(ta + 2.4f));
-        it.pts[3] = ty - (int)(TARGET_SIZE * 0.5f * cosf(ta + 2.4f));
-        it.pts[4] = tx + (int)(TARGET_SIZE * 0.5f * sinf(ta - 2.4f));
-        it.pts[5] = ty - (int)(TARGET_SIZE * 0.5f * cosf(ta - 2.4f));
-        it.rect = {std::min({it.pts[0], it.pts[2], it.pts[4]}) - 1,
-                   std::min({it.pts[1], it.pts[3], it.pts[5]}) - 1,
-                   std::max({it.pts[0], it.pts[2], it.pts[4]}) + 1,
-                   std::max({it.pts[1], it.pts[3], it.pts[5]}) + 1};
-        it.vector = ais_vector::project(vector_plot, tx, ty, tgt.motion, tgt.lost, tgt.cog, tgt.sog);
-        it.rect = dirty_rects::join(it.rect, it.vector.bounds());
-
-        if (plotted) {
-            g_plot_src[plot_count] = (uint16_t)t;
-            plotted[plot_count++] = {tgt.mmsi, (int16_t)tx, (int16_t)ty, dist_m,
-                                     tgt.motion == ais::Motion::Moving, tgt.lost};
+        // Triangle pointing along the target's COG (head-up)
+        float ta = ((isfinite(tg.cog) ? tg.cog : 0.0f) - rot) * DEG_TO_RAD;
+        int bx  = tx + (int)(TARGET_SIZE * sinf(ta));
+        int by  = ty - (int)(TARGET_SIZE * cosf(ta));
+        int plx = tx + (int)(TARGET_SIZE * 0.5f * sinf(ta + 2.4f));
+        int ply = ty - (int)(TARGET_SIZE * 0.5f * cosf(ta + 2.4f));
+        int srx = tx + (int)(TARGET_SIZE * 0.5f * sinf(ta - 2.4f));
+        int sry = ty - (int)(TARGET_SIZE * 0.5f * cosf(ta - 2.4f));
+        int mx = std::min({bx, plx, srx}), my = std::min({by, ply, sry});
+        lv_point_t pts[4] = {
+            {(lv_coord_t)(bx - mx),  (lv_coord_t)(by - my)},
+            {(lv_coord_t)(plx - mx), (lv_coord_t)(ply - my)},
+            {(lv_coord_t)(srx - mx), (lv_coord_t)(sry - my)},
+            {(lv_coord_t)(bx - mx),  (lv_coord_t)(by - my)}};
+        if (memcmp(pts, a_tgt_pts[n][t], sizeof(pts)) != 0) {
+            lv_obj_invalidate(ln);   // clear the old shape
+            memcpy(a_tgt_pts[n][t], pts, sizeof(pts));
+            lv_line_set_points(ln, a_tgt_pts[n][t], 4);
         }
-        if (!tgt.lost) visible_count++;
+        lv_obj_set_pos(ln, mx, my);
+        // Lost targets (no position for 6 min) are orange until removed
+        lv_color_t col = tg.lost ? col_lost() : motion_color(tg.motion);
+        if (a_tgt_col[n][t] != col.full) {
+            lv_obj_set_style_line_color(ln, col, 0);
+            a_tgt_col[n][t] = col.full;
+        }
+        set_shown(ln, true);
+        set_vector(n, t, ais_vector::project(vector_plot, tx, ty, tg.motion, tg.lost, tg.cog, tg.sog));
+
+        // Name under the triangle (shown below for the nearest ones)
+        char id[12];
+        snprintf(id, sizeof(id), "%lu", (unsigned long)tg.mmsi);
+        canvas_label_if_changed(a_tgt_name[n][t], tg.name[0] ? tg.name : id);
+        lv_obj_set_pos(a_tgt_name[n][t], tx - DISPLAY_CX, ty + TARGET_SIZE + 2);
+
+        if (plotted)
+            plotted[plot_count++] = {tg.mmsi, (int16_t)tx, (int16_t)ty, tg.dist_m,
+                                     tg.motion == ais::Motion::Moving, tg.lost};
     }
 
     // ── Selected vessel: keep it, or pick another if it has gone ───────────
-    // plotted[i] was drawn as items[i + 1] ("N" is items[0]).
     AisInfo& info = a_info[n];
     int sel = -1;
     if (info.open && plot_count) {
@@ -806,86 +874,45 @@ void ais_display_update(int n, float own_lat, float own_lon,
         if (sel < 0) sel = info.mmsi ? ais_select::replacement(plotted, plot_count, info.last_range_m)
                                      : ais_select::default_pick(plotted, plot_count);
     }
-    if (sel >= 0) {
-        info.mmsi = plotted[sel].mmsi;
-        info.last_range_m = plotted[sel].range_m;
-        AisItem& it = items[sel + 1];
-        it.selected = true;
-        const int b = SELECT_BOX + 1;
-        it.rect = dirty_rects::join(it.rect, {it.cx - b, it.cy - b, it.cx + b, it.cy + b});
+    for (int c = 0; c < 4; ++c) {
+        if (sel >= 0) {
+            int x = plotted[sel].x + bracket_sx[c] * SELECT_BOX;
+            int y = plotted[sel].y + bracket_sy[c] * SELECT_BOX;
+            lv_obj_set_pos(a_bracket[n][c], x - (bracket_sx[c] > 0 ? SELECT_ARM : 0),
+                                            y - (bracket_sy[c] > 0 ? SELECT_ARM : 0));
+        }
+        set_shown(a_bracket[n][c], sel >= 0);
     }
 
-    // ── Repaint: rebuild the static layer when it changes, otherwise restore
-    // and redraw only the areas whose items changed. ────────────────────────
-    uint16_t bg_full = bg_col.full;
-    bool static_changed = a_static_range[n] != range
-                       || a_static_bg[n] != bg_full;
-    bool partial_ok = a_static[n] && a_items[n] && !force && !static_changed;
-    dirty_rects::Set<16> dirty(480, 480);
-    if (partial_ok) {
-        dirty_rects::collect(dirty, a_items[n], a_item_count[n], items, item_count);
-        partial_ok = !dirty.overflow() && dirty.area() <= 480 * 480 * 2 / 5;
-    }
+    // Names are off unless the screen's settings turn them on. Then only the
+    // nearest AIS_MAX_NAMES are named, so a busy plot doesn't fill with text,
+    // and none while the info card is open: it names the selected vessel.
+    bool names = ais_show_names(n) && !info.open;
+    for (int t = 0; t < AIS_MAX_DRAWN; t++)
+        set_shown(a_tgt_name[n][t], names && t < shown && t < AIS_MAX_NAMES);
 
-    if (!partial_ok) {
-        if (a_static[n] && !static_changed) {
-            memcpy(a_cbuf[n], a_static[n], 480 * 480 * sizeof(lv_color_t));
-        } else {
-            ais_draw_static(a_canvas[n], range, bg_col);
-            if (a_static[n]) {
-                memcpy(a_static[n], a_cbuf[n], 480 * 480 * sizeof(lv_color_t));
-                a_static_range[n] = range;
-                a_static_bg[n] = bg_full;
-            }
-        }
-        for (size_t i = 0; i < item_count; ++i) ais_draw_vector(a_canvas[n], vector_plot, items[i]);
-        for (size_t i = 0; i < item_count; ++i) ais_draw_item(a_canvas[n], items[i]);
-        lv_obj_invalidate(a_canvas[n]);
-    } else if (dirty.size()) {
-        for (size_t r = 0; r < dirty.size(); ++r) {
-            const dirty_rects::Rect& d = dirty[r];
-            size_t w = d.x2 - d.x1 + 1;
-            for (int y = d.y1; y <= d.y2; ++y)
-                memcpy(a_cbuf[n] + y * 480 + d.x1, a_static[n] + y * 480 + d.x1,
-                       w * sizeof(lv_color_t));
-        }
-        // Items touching a dirty area lie wholly inside it (see dirty_rects::collect).
-        for (size_t i = 0; i < item_count; ++i)
-            if (dirty.intersects(items[i].rect)) ais_draw_vector(a_canvas[n], vector_plot, items[i]);
-        for (size_t i = 0; i < item_count; ++i)
-            if (dirty.intersects(items[i].rect)) ais_draw_item(a_canvas[n], items[i]);
-        lv_area_t origin;
-        lv_obj_get_coords(a_canvas[n], &origin);
-        for (size_t r = 0; r < dirty.size(); ++r) {
-            const dirty_rects::Rect& d = dirty[r];
-            lv_area_t area = {(lv_coord_t)(origin.x1 + d.x1), (lv_coord_t)(origin.y1 + d.y1),
-                              (lv_coord_t)(origin.x1 + d.x2), (lv_coord_t)(origin.y1 + d.y2)};
-            lv_obj_invalidate_area(a_canvas[n], &area);
-        }
-    }
-    if (a_items[n]) {
-        memcpy(a_items[n], items, item_count * sizeof(AisItem));
-        a_item_count[n] = item_count;
-    }
-
-    // ── Update info labels ───────────────────────────────────────────────────
-    if (a_range_lbl[n]) {
-        canvas_label_if_changed(a_range_lbl[n], range->label);
-    }
-    canvas_label_if_changed(a_vect_lbl[n], ais_vector::horizon(screen_configs[n].graph_time_range).label);
-    if (a_tgt_lbl[n]) {
-        char buf[16];
-        snprintf(buf, sizeof(buf), "TGT: %d", visible_count);
-        canvas_label_if_changed(a_tgt_lbl[n], buf);
-    }
+    // ── Info labels ──────────────────────────────────────────────────────────
+    char buf[24];
+    canvas_label_if_changed(a_range_lbl[n], range->label);
+    canvas_label_if_changed(a_vect_lbl[n], ais_vector::horizon(range_id).label);
+    snprintf(buf, sizeof(buf), "TGT: %d", visible_count);
+    canvas_label_if_changed(a_tgt_lbl[n], buf);
+    char sog_text[16];
+    fmt_speed(sog_text, sizeof(sog_text), own_sog);
+    snprintf(buf, sizeof(buf), isfinite(own_sog) ? "SOG %s" : "SOG ---", sog_text);
+    canvas_label_if_changed(a_sog_lbl[n], buf);
+    if (isnan(own_cog)) snprintf(buf, sizeof(buf), "COG ---");
+    else                snprintf(buf, sizeof(buf), "COG %03.0f\xc2\xb0", own_cog);
+    canvas_label_if_changed(a_cog_lbl[n], buf);
 
     // ── Info box: card data, then the nearest-first list for the arrows ─────
-    int src = sel >= 0 ? g_plot_src[sel] : -1;
-    uint32_t sel_mmsi = sel >= 0 ? plotted[sel].mmsi : 0;
-    if (plotted) ais_select::sort_by_range(plotted, plot_count);
     if (info.open) {
-        int rank = sel >= 0 ? ais_select::find(plotted, plot_count, sel_mmsi) + 1 : 0;
-        ais_card_update(n, src, rank, (int)plot_count, own_lat, own_lon, own_cog, own_sog);
+        if (sel >= 0) {
+            info.mmsi = plotted[sel].mmsi;
+            info.last_range_m = plotted[sel].range_m;
+        }
+        // plotted[i] is g_ais_draw[i], already nearest first
+        ais_card_update(n, sel, sel + 1, (int)plot_count, own_lat, own_lon, own_cog, own_sog);
         a_card_vel[n] = vel;
     }
     a_plotted_count[n] = plotted ? plot_count : 0;
@@ -898,32 +925,29 @@ void ais_display_update(int n, float own_lat, float own_lon,
 void ais_display_destroy(int n) {
     if (n < 0 || n >= NUM_SCREENS) return;
 
-    if (a_bg[n]) { lv_obj_del(a_bg[n]); a_bg[n] = NULL; }
-    a_canvas[n] = NULL;
+    if (a_bg[n]) { lv_obj_del(a_bg[n]); a_bg[n] = NULL; }   // deletes all children
+    a_touch[n] = NULL;
     a_range_lbl[n] = NULL;
     a_vect_lbl[n] = NULL;
     a_sog_lbl[n] = NULL;
     a_cog_lbl[n] = NULL;
     a_tgt_lbl[n] = NULL;
+    a_north[n] = NULL;
+    a_zoom_btn[n][0] = a_zoom_btn[n][1] = NULL;
+    for (int r = 0; r < AIS_MAX_RINGS; r++) a_ring[n][r] = NULL;
+    a_ring_range[n] = -1;
+    for (auto& b : a_bracket[n]) b = NULL;
+    if (a_tgt_line && a_tgt_name)
+        for (int t = 0; t < AIS_MAX_DRAWN; t++) { a_tgt_line[n][t] = NULL; a_tgt_name[n][t] = NULL; }
+    if (a_vec_line && a_vec_mark)
+        for (int t = 0; t < AIS_MAX_DRAWN; t++) { a_vec_line[n][t] = NULL; a_vec_mark[n][t] = NULL; }
     a_swipe[n] = NULL;
     a_info_btn[n] = a_card[n] = a_prev_btn[n] = a_next_btn[n] = NULL;
-    a_zoom_in_btn[n] = a_zoom_out_btn[n] = NULL;
     a_card_title[n] = a_card_status[n] = a_card_count[n] = NULL;
     for (auto& v : a_card_val[n]) v = NULL;
     free(a_plotted[n]);  // psram_array uses heap_caps_calloc/calloc; both free() safely
     a_plotted[n] = NULL;
     a_plotted_count[n] = 0;
-
-    if (a_cbuf[n]) {
-        heap_caps_free(a_cbuf[n]);
-        a_cbuf[n] = NULL;
-    }
-    heap_caps_free(a_static[n]);
-    a_static[n] = NULL;
-    a_static_range[n] = NULL;
-    heap_caps_free(a_items[n]);
-    a_items[n] = NULL;
-    a_item_count[n] = 0;
 }
 
 // ─── Public: Fetch AIS targets from Signal K REST API ────────────────────────
@@ -982,6 +1006,7 @@ void ais_fetch_targets(const char* server_ip, uint16_t server_port) {
     char url[128];
     snprintf(url, sizeof(url), "http://%s:%u/signalk/v1/api/vessels", server_ip, server_port);
     http.setTimeout(1500);
+    http.useHTTP10(true);   // no chunked encoding, so the reply can be parsed off the connection
     http.begin(url);
     int httpCode = http.GET();
     if (httpCode != 200) {
@@ -991,23 +1016,39 @@ void ais_fetch_targets(const char* server_ip, uint16_t server_port) {
         return;
     }
 
-    // Success — reset failure tracking
-    g_ais_fail_count = 0;
-    g_ais_self_key_failed = false;
-
-    String payload = http.getString();
-    http.end();
+    // Parse straight off the connection, keeping only what the plot needs.
+    // The full list is often 100 KB or more, nearly all of it our own vessel's
+    // data, and nested deeper than ArduinoJson's default limit of 10 levels
+    // (e.g. notifications.electrical.ac.shore.phase.A.current.values...).
+    // The speed's timestamp and source are kept for motion confirmation.
+    JsonDocument filter;
+    filter["*"]["navigation"]["position"]["value"] = true;
+    filter["*"]["navigation"]["position"]["latitude"] = true;
+    filter["*"]["navigation"]["position"]["longitude"] = true;
+    filter["*"]["navigation"]["courseOverGroundTrue"]["value"] = true;
+    filter["*"]["navigation"]["speedOverGround"]["value"] = true;
+    filter["*"]["navigation"]["speedOverGround"]["timestamp"] = true;
+    filter["*"]["navigation"]["speedOverGround"]["$source"] = true;
+    filter["*"]["name"] = true;
 
     BasicJsonDocument<PsramAllocatorAis> doc(16384);
-    DeserializationError err = deserializeJson(doc, payload);
+    DeserializationError err = deserializeJson(doc, http.getStream(),
+                                               DeserializationOption::Filter(filter),
+                                               DeserializationOption::NestingLimit(40));
+    http.end();
     if (err) {
-        Serial.printf("[AIS] JSON parse error: %s\n", err.c_str());
+        g_ais_fail_count++;   // back off rather than retry a bad reply every 5 s
+        if (g_ais_fail_count == 1) Serial.printf("[AIS] vessels parse error: %s\n", err.c_str());
         return;
     }
     if (!doc.is<JsonObject>()) {
         Serial.println("[AIS] Expected a vessel object; keeping the previous snapshot");
         return;
     }
+
+    // Success — reset failure tracking
+    g_ais_fail_count = 0;
+    g_ais_self_key_failed = false;
 
     if (!xSemaphoreTake(g_ais_mutex, pdMS_TO_TICKS(100))) return;
 
