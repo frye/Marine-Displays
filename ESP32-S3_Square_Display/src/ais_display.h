@@ -43,6 +43,9 @@ void ais_sk_position(const char* ctx, double lat, double lon);
 void ais_sk_cog(const char* ctx, double rad);
 void ais_sk_sog(const char* ctx, double ms);
 void ais_sk_name(const char* ctx, const char* name, const char* mmsi);
+// AIS from the NMEA0183 input (MMSI, degrees, knots)
+void ais_stream_update_position(uint32_t mmsi, double lat, double lon, double cog_deg, double sog_kn);
+void ais_stream_update_name(uint32_t mmsi, const char* name);
 
 #ifdef __cplusplus
 }

@@ -212,6 +212,8 @@ const char* n2k_field_label(N2kField f);
 
 // SI unit string for a given N2kField (used by convert_unit for display).
 const char* n2k_field_unit(N2kField f);
+// Receive-only adapters share the existing field/unit/freshness routing.
+void n2k_ingest_value(N2kField field, float value);
 
 // Map a SignalK-style path string (stored in screen_configs) to an N2kField.
 // e.g. "propulsion.*.revolutions" -> N2K_ENGINE_RPM

@@ -645,3 +645,40 @@ void ais_sk_name(const char* ctx, const char* name, const char* mmsi) {
     }
     xSemaphoreGive(g_ais_mutex);
 }
+
+// ─── NMEA0183: AIS from the TCP/UDP input (see nmea0183_input.cpp) ──────────
+// Keyed by MMSI, like the Signal K context, so names heard first are kept.
+void ais_stream_update_position(uint32_t mmsi, double lat, double lon, double cog_deg, double sog_kn) {
+    if (!isfinite(lat) || !isfinite(lon)) return;
+    if (!g_ais_mutex || !xSemaphoreTake(g_ais_mutex, pdMS_TO_TICKS(50))) {
+        Serial.println("[NMEA0183] AIS cache busy; position dropped");
+        return;
+    }
+    char id[12];
+    snprintf(id, sizeof(id), "%lu", (unsigned long)mmsi);
+    int i = ais_find(id);
+    if (i < 0) {
+        i = ais_add(id, (float)lat, (float)lon);
+        if (i >= 0 && !g_ais_targets[i].mmsi[0]) strncpy(g_ais_targets[i].mmsi, id, sizeof(g_ais_targets[i].mmsi) - 1);
+    }
+    if (i >= 0) {
+        AisTarget& t = g_ais_targets[i];
+        float cog = isfinite(cog_deg) ? (float)cog_deg : 0.0f;
+        float sog = isfinite(sog_kn) ? convert_speed((float)(sog_kn / 1.94384)) : 0.0f;
+        if (!t.has_pos || t.lat != (float)lat || t.lon != (float)lon || fabsf(cog - t.cog) > 0.5f) g_ais_gen++;
+        t.lat = (float)lat;
+        t.lon = (float)lon;
+        t.cog = cog;
+        t.sog = sog;
+        t.has_pos = true;
+        t.seen_ms = millis();
+    }
+    xSemaphoreGive(g_ais_mutex);
+}
+
+void ais_stream_update_name(uint32_t mmsi, const char* name) {
+    if (!name || !name[0]) return;
+    char id[12];
+    snprintf(id, sizeof(id), "%lu", (unsigned long)mmsi);
+    ais_sk_name(id, name, id);
+}

@@ -16,6 +16,8 @@ bool test_mode = false;
 #include "ui.h"
 #include "ui_Settings.h"
 #include "signalk_config.h"
+#include "nmea0183_input.h"
+#include <nmea0183_network.h>
 #include "screen_config_c_api.h"
 #include "network_setup.h"
 #include "gauge_config.h"
@@ -865,7 +867,8 @@ extern "C" void update_needles_for_screen(int screen_num) {
         return;
     } else if (screen_configs[screen_idx].display_type == DISPLAY_TYPE_AIS) {
         // AIS radar display — targets arrive over the Signal K connection
-        // (see enqueue_ais_subscription in signalk_config.cpp)
+        // (see enqueue_ais_subscription in signalk_config.cpp), or from the
+        // NMEA0183 input when that is the selected source
         // Own-boat nav data: COG/SOG from Signal K (radians/m→s → degrees/knots)
         float own_cog_rad = get_sensor_value_by_path("navigation.courseOverGroundTrue");
         float own_sog_ms  = get_sensor_value_by_path("navigation.speedOverGround");
@@ -1324,7 +1327,9 @@ void setup() {
     Serial.println("'");
     Serial.flush();
     
-    if (sk_ip.length() > 0 && is_wifi_connected()) {
+    if (nmea0183::enabled()) {
+        if (!start_nmea0183_input()) Serial.println("[NMEA0183] Input not started; see Network status");
+    } else if (sk_ip.length() > 0 && is_wifi_connected()) {
         Serial.println("Starting Signal K...");
         Serial.flush();
         enable_signalk("", "", sk_ip.c_str(), get_signalk_server_port());
@@ -1344,6 +1349,7 @@ void setup() {
 }
 
 void loop() {
+    poll_nmea0183_input();
     wifi_keepalive();
     ais_display_poll();   // save an AIS range changed on the display
     {   // Log any web request that holds up the display for over a second
@@ -1455,8 +1461,8 @@ void loop() {
         
         rotate_needle(needle_angle);
         rotate_lower_needle(lower_needle_angle);
-    } else {
-        // Use values from Signal K (automatically updated by background task)
+    } else if (!nmea0183::enabled() || !is_signalk_ws_paused()) {
+        // Use values from the selected input (automatically updated by background task)
         // Update needles every 100ms for smooth operation
         unsigned long now = millis();
         if (now - last_needle_update >= 100) {

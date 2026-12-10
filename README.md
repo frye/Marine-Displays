@@ -20,8 +20,8 @@ I've created some marine displays using ESP32 display boards. The idea behind th
 
 | Display | Board | Data | Folder |
 |---|---|---|---|
-| 4" Square | [ESP32-S3-Touch-LCD-4](https://www.waveshare.com/esp32-s3-touch-lcd-4.htm), 480×480 (V3 and V4) | Signal K over WiFi | `ESP32-S3_Square_Display` |
-| 4" Square NMEA 2000 | Same board | NMEA 2000 bus, or a WiFi gateway (Yacht Devices, Actisense, SeaSmart) | `ESP32-S3_Square_Display-NMEA` |
+| 4" Square | [ESP32-S3-Touch-LCD-4](https://www.waveshare.com/esp32-s3-touch-lcd-4.htm), 480×480 (V3 and V4) | Signal K or NMEA0183 TCP/UDP over WiFi | `ESP32-S3_Square_Display` |
+| 4" Square NMEA 2000 | Same board | NMEA 2000 bus/gateway, or NMEA0183 TCP/UDP over WiFi | `ESP32-S3_Square_Display-NMEA` |
 | 2.8" Round | [ESP32-S3-Touch-LCD-2.8C](https://www.waveshare.com/esp32-s3-touch-lcd-2.8c.htm), 480×480 | Signal K over WiFi | `ESP32-S3_2.8in_IPS_LCD_Round_Display` |
 | 2.1" Round | ESP32-S3 2.1" round display, 480×480 | Signal K over WiFi | `ESP32-S3_2.1in_IPS_LCD_Round_Display` |
 | 4.2" RLCD | ESP32-S3 4.2" reflective LCD, easy to read in sunlight | Signal K over WiFi | `ESP32-S3_RLCD_4.2_Display` |
@@ -31,6 +31,8 @@ The round displays follow a gauge-type idea: a smart gauge for engine informatio
 The square display builds on that with many more screen types: single, dual and quad value screens, graphs, compass, position, a full wind instrument, AIS, anchor alarm and, on the NMEA 2000 version, attitude (heel and pitch).
 
 The Signal K versions connect over WiFi using a WebSocket and subscribe to the data paths, so values update instantly. The NMEA 2000 version needs no Signal K server: it reads the boat's NMEA 2000 network directly, or the same data from a WiFi gateway.
+
+Both square builds also accept **TCP client (NMEA0183)** or **UDP listener (NMEA0183)** as an alternative source. This includes a plain DataHub stream forwarded through a remote TCP relay. See [NMEA0183 setup, supported readings and limitations](docs/nmea0183.md).
 
 It's all available for free here, try it, test, tell me what works.
 
