@@ -70,6 +70,9 @@ std::vector<String> get_all_signalk_paths();
 // Load persisted preferences and screen configs (from NVS or SD fallback)
 void load_preferences();
 
+// AIS screen: show vessel names on the radar (off unless turned on)
+bool ais_show_names(int screen);
+
 // Dump loaded `screen_configs` to the log for debugging
 void dump_screen_configs();
 

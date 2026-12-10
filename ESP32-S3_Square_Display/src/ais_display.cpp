@@ -3,6 +3,8 @@
 #include "ui.h"
 #include "screen_config_c_api.h"
 #include "unit_convert.h"
+#include "network_setup.h"
+#include "display_button.h"
 #include <Arduino.h>
 #include <math.h>
 #include <freertos/semphr.h>
@@ -258,11 +260,21 @@ extern void tap_reset_ignore_press();
 // + zooms in (smaller range), - zooms out (bigger range)
 static void zoom_btn_cb(lv_event_t* e) {
     lv_event_code_t code = lv_event_get_code(e);
-    if (code == LV_EVENT_PRESSED) { tap_reset_ignore_press(); return; }   // not a brightness tap
-    if (code != LV_EVENT_CLICKED) return;
     int v = (int)(intptr_t)lv_event_get_user_data(e);
-    int n = v / 2, dir = (v % 2) ? -1 : 1;
+    int n = v / 2, plus = v % 2, dir = plus ? -1 : 1;
     if (n < 0 || n >= NUM_SCREENS) return;
+    // A press within 200 ms of this button's last release is contact bounce,
+    // not another step (the same rule as the NMEA display's AIS buttons).
+    static uint32_t last_release_ms[NUM_SCREENS][2] = {};
+    static bool press_ok[NUM_SCREENS][2] = {};
+    uint32_t now = millis();
+    if (code == LV_EVENT_PRESSED) {
+        tap_reset_ignore_press();   // not a brightness tap
+        press_ok[n][plus] = (now - last_release_ms[n][plus]) >= 200;
+        return;
+    }
+    if (code == LV_EVENT_RELEASED) { last_release_ms[n][plus] = now; return; }
+    if (code != LV_EVENT_CLICKED || !press_ok[n][plus]) return;
     int idx = screen_configs[n].graph_time_range;
     if (idx > AIS_RANGE_MAX_IDX) idx = AIS_RANGE_DEFAULT_IDX;
     int nidx = idx + dir;
@@ -276,22 +288,11 @@ static void zoom_btn_cb(lv_event_t* e) {
 }
 
 static lv_obj_t* make_zoom_btn(int n, int plus) {
-    lv_obj_t* b = lv_btn_create(a_bg[n]);
-    lv_obj_set_size(b, 56, 56);
-    lv_obj_align(b, LV_ALIGN_BOTTOM_RIGHT, -8, plus ? -72 : -8);
-    lv_obj_set_style_radius(b, 10, 0);
-    lv_obj_set_style_bg_color(b, lv_color_make(0, 40, 20), 0);
-    lv_obj_set_style_bg_opa(b, LV_OPA_70, 0);
-    lv_obj_set_style_bg_color(b, lv_color_make(40, 100, 40), LV_STATE_PRESSED);
-    lv_obj_set_style_border_color(b, lv_color_make(100, 200, 100), 0);
-    lv_obj_set_style_border_width(b, 2, 0);
-    lv_obj_set_style_shadow_width(b, 0, 0);
-    lv_obj_clear_flag(b, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_t* l = lv_label_create(b);
-    lv_label_set_text(l, plus ? "+" : "-");
-    lv_obj_set_style_text_font(l, &inter_24, 0);
-    lv_obj_set_style_text_color(l, lv_color_make(100, 200, 100), 0);
-    lv_obj_center(l);
+    // Bottom right, + above -
+    const int x = 480 - 8 - display_button::SIZE;
+    const int y = plus ? 480 - 8 - 2 * display_button::SIZE - display_button::GAP
+                       : 480 - 8 - display_button::SIZE;
+    lv_obj_t* b = display_button::create(a_bg[n], x, y, plus ? "+" : "-", &inter_24);
     lv_obj_add_event_cb(b, zoom_btn_cb, LV_EVENT_ALL, (void*)(intptr_t)(n * 2 + plus));
     return b;
 }
@@ -526,8 +527,9 @@ void ais_display_update(int n, float own_lat, float own_lon,
             set_shown(a_tgt_line[n][t], show);
         }
 
-        // Name every target on the plot, or only the nearest AIS_MAX_NAMES
-        // when there are more, so a busy plot doesn't fill with text
+        // Names are off unless the screen's settings turn them on. Then every
+        // target is named, or only the nearest AIS_MAX_NAMES when there are
+        // more, so a busy plot doesn't fill with text
         for (int t = 0; t < AIS_MAX_TARGETS; t++) {
             bool show_name = false;
             if (tgt_dist[t] >= 0.0f) {
@@ -539,7 +541,7 @@ void ais_display_update(int n, float own_lat, float own_lon,
                 }
                 show_name = nearer < AIS_MAX_NAMES;
             }
-            set_shown(a_tgt_name[n][t], show_name);
+            set_shown(a_tgt_name[n][t], show_name && ais_show_names(n));
         }
         xSemaphoreGive(g_ais_mutex);
 

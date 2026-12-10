@@ -191,9 +191,9 @@ void graph_display_create(int screen_num) {
     
     // Configure chart type based on configuration
     lv_chart_type_t chart_type = LV_CHART_TYPE_LINE;  // Default
-    if (cfg.graph_chart_type == 1) {
+    if ((cfg.graph_chart_type & GRAPH_CHART_TYPE_MASK) == 1) {
         chart_type = LV_CHART_TYPE_BAR;
-    } else if (cfg.graph_chart_type == 2) {
+    } else if ((cfg.graph_chart_type & GRAPH_CHART_TYPE_MASK) == 2) {
         chart_type = LV_CHART_TYPE_SCATTER;
     }
     lv_chart_set_type(graph_charts[screen_num], chart_type);
@@ -235,12 +235,12 @@ void graph_display_create(int screen_num) {
     }
     
     // Set series style based on chart type
-    if (cfg.graph_chart_type == 0) {  // Line chart
+    if ((cfg.graph_chart_type & GRAPH_CHART_TYPE_MASK) == 0) {  // Line chart
         lv_obj_set_style_line_width(graph_charts[screen_num], 3, LV_PART_ITEMS);
         lv_obj_set_style_size(graph_charts[screen_num], 0, LV_PART_INDICATOR);  // Hide point markers
-    } else if (cfg.graph_chart_type == 1) {  // Bar chart
+    } else if ((cfg.graph_chart_type & GRAPH_CHART_TYPE_MASK) == 1) {  // Bar chart
         lv_obj_set_style_size(graph_charts[screen_num], 0, LV_PART_INDICATOR);  // No point markers
-    } else if (cfg.graph_chart_type == 2) {  // Scatter plot
+    } else if ((cfg.graph_chart_type & GRAPH_CHART_TYPE_MASK) == 2) {  // Scatter plot
         lv_obj_set_style_size(graph_charts[screen_num], 8, LV_PART_INDICATOR);  // Show point markers
         lv_obj_set_style_line_width(graph_charts[screen_num], 0, LV_PART_ITEMS); // No connecting lines
     }

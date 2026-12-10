@@ -550,6 +550,11 @@ extern uint8_t LCD_Backlight;
 extern "C" int ui_get_current_screen(void);
 extern "C" void ui_set_screen(int screen_num);
 
+// AIS screens: vessel names on the plot (see AIS_SHOW_NAMES_BIT)
+bool ais_show_names(int screen) {
+    return screen >= 0 && screen < NUM_SCREENS && ais_show_names_cfg(&screen_configs[screen]);
+}
+
 void save_preferences(bool skip_screen_blobs = false) {
     preferences.end();
     if (!preferences.begin(SETTINGS_NAMESPACE, false)) {
@@ -1875,7 +1880,7 @@ void handle_gauges_screen() {
     const char* ctNames[] = {"Line Chart","Bar Chart","Scatter Plot"};
     for (int ct = 0; ct < 3; ct++) {
         html += "<option value='" + String(ct) + "'";
-        if (screen_configs[s].graph_chart_type == ct) html += " selected";
+        if ((screen_configs[s].graph_chart_type & GRAPH_CHART_TYPE_MASK) == ct) html += " selected";
         html += ">" + String(ctNames[ct]) + "</option>";
     }
     html += "</select></label></div>";
@@ -1930,6 +1935,9 @@ void handle_gauges_screen() {
         html += ">" + String(ais_range_preset(static_cast<uint8_t>(range))->label) + "</option>";
     }
     html += "</select></label></div>";
+    html += "<div style='margin-bottom:8px;'><label><input type='checkbox' name='ais_names_" + String(s) + "' value='1'"
+            + String(ais_show_names(s) ? " checked" : "") + "> Show vessel names</label>"
+            "<div style='font-size:0.85em;color:#888'>Names the 10 nearest vessels on the radar. The info box always shows the name.</div></div>";
     html += "<div style='margin-bottom:8px;'>";
     html += "<label>Background Colour: <input name='ais_bg_color_" + String(s) + "' type='color' value='" + String(screen_configs[s].number_bg_color[0] ? screen_configs[s].number_bg_color : "#001020") + "'></label></div>";
     } // end displayType == DISPLAY_TYPE_AIS
@@ -1949,7 +1957,7 @@ void handle_gauges_screen() {
     // ── Anchor Alarm config ───────────────────────────────────────────────
     if (displayType == DISPLAY_TYPE_ANCHOR) {
     html += "<h4>Anchor Alarm Settings</h4>";
-    html += "<p style='color:#aaa;'>Tap the map to place the anchor, or use <b>Drop Here</b> to drop at the current boat position. Once dropped, the button changes to <b>Weigh anchor</b>: tap it to remove the anchor and disable its alarm, keeping the configured radius. Use [&minus;]/[+] to adjust the alarm radius. Arm/disarm the alarm with the ALARM button.</p>";
+    html += "<p style='color:#aaa;'>Tap the map to place the anchor, or use the arrow button (<b>Drop here</b>) to drop at the current boat position. Once dropped, the button changes to <b>Weigh anchor</b>: tap it to remove the anchor and disable its alarm, keeping the configured radius. Use [&minus;]/[+] to adjust the alarm radius. Arm/disarm the alarm with the bell button (red when armed).</p>";
     html += "<p style='color:#aaa;'>GPS position is required (NMEA 2000 PGN 129025/129029). Track history is stored in RAM and lost on reboot.</p>";
     // Depth source — stored in number_path (unused for anchor display type)
     {
@@ -2392,6 +2400,14 @@ void handle_save_gauges() {
                     String aisRangeKey = "ais_range_" + String(s);
                     if (screen_configs[s].display_type == DISPLAY_TYPE_AIS && config_server.hasArg(aisRangeKey)) {
                         screen_configs[s].graph_time_range = (uint8_t)config_server.arg(aisRangeKey).toInt();
+                    }
+
+                    // AIS vessel names — a checkbox, so it is only sent when ticked.
+                    // The range select is always sent with an AIS screen's settings.
+                    if (screen_configs[s].display_type == DISPLAY_TYPE_AIS && config_server.hasArg(aisRangeKey)) {
+                        ais_set_show_names_cfg(&screen_configs[s], config_server.hasArg("ais_names_" + String(s)));
+                    } else if (screen_configs[s].display_type != DISPLAY_TYPE_AIS) {
+                        ais_set_show_names_cfg(&screen_configs[s], 0);  // leave graph chart types clean
                     }
 
                     // AIS background colour — only apply for AIS screens

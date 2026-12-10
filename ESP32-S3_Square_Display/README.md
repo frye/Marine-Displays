@@ -28,14 +28,16 @@ It features:
 - Graph display with the option for an additional data source & data retained while device is powered
 - Navigation Display with heading & Dual data feilds
 - Position and Time display
-- AIS Radar display
+- AIS Radar display. Vessel names on the plot are off by default; "Show vessel names" in the AIS screen settings names the nearest 10.
 
 ### Anchor controls
 
-Anchor Watch uses AIS-style blue-bordered controls: 44-pixel round radius and
-nudge buttons, with matching pill buttons for Drop Here/Weigh anchor and Alarm.
-The nudge buttons are spaced apart for touch; radius steps and limits, anchor
-placement, and alarm behavior are unchanged. An armed alarm still turns red.
+Every on-screen button on the AIS and Anchor screens is the same 44-pixel round,
+blue-bordered button as the AIS "i" button (shared/DisplayUi/src/display_button.h).
+On Anchor Watch, Drop here/Weigh anchor is an arrow button and the alarm is a bell
+button, each with a caption underneath. The nudge buttons are spaced apart for
+touch; radius steps and limits, anchor placement, and alarm behavior are
+unchanged. An armed alarm still turns red.
 As on AIS, a repeat tap on the same button within 200 ms is treated as contact
 bounce; taps on different buttons are never filtered.
 

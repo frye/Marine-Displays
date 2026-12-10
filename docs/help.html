@@ -187,8 +187,8 @@
       <tr><td>Graph</td><td>Line or bar chart over 1–30 minutes, with an optional second value</td><td>✓</td><td></td><td>✓</td></tr>
       <tr><td>Compass</td><td>Heading, with extra data fields</td><td>✓</td><td></td><td>✓</td></tr>
       <tr><td>Position</td><td>Latitude/longitude and time</td><td>✓</td><td></td><td>✓</td></tr>
-      <tr><td>AIS</td><td>AIS radar of up to 50 nearby vessels, keeping the nearest. Tap <b>+</b> to zoom in and <b>−</b> to zoom out (bottom right; top right on the NMEA 2000 display); the new range is saved when you leave the screen and shows on the configuration page. The NMEA 2000 display adds a vessel info box and movement lines, see <a href="#nmea-ais">below</a></td><td>✓</td><td></td><td></td></tr>
-      <tr><td>Anchor Alarm</td><td>Anchor watch with alarm radius</td><td>✓</td><td></td><td></td></tr>
+      <tr><td>AIS</td><td>AIS radar of up to 50 nearby vessels, keeping the nearest. Tap <b>+</b> to zoom in and <b>−</b> to zoom out (bottom right; top right on the NMEA 2000 display); the new range is saved when you leave the screen and shows on the configuration page. Vessel names on the radar are off unless you tick <b>Show vessel names</b> in the screen's settings. The NMEA 2000 display adds a vessel info box and movement lines, see <a href="#nmea-ais">below</a></td><td>✓</td><td></td><td></td></tr>
+      <tr><td>Anchor Alarm</td><td>Anchor watch with alarm radius. Round buttons along the bottom: <b>−</b>/<b>+</b> change the radius, the arrow drops the anchor here (or weighs it), and the bell arms the alarm (red when armed). The caption under each says what it does</td><td>✓</td><td></td><td></td></tr>
       <tr><td>Attitude</td><td>Heel and pitch (NMEA 2000 display)</td><td>✓</td><td></td><td></td></tr>
     </table></div>
     <p class="small">On the Round displays Gauge + Value is called Gauge + Number, and on the RLCD the value screens are called Number, Dual and Quad.</p>
@@ -358,7 +358,7 @@
       <li><b>Range:</b> 0.1, 0.25, 0.5, 1, 2, 5, 10 or 20 NM, with <b>+</b> and <b>−</b> at the top right. The buttons dim at the smallest and largest range.</li>
       <li><b>Colours:</b> green is a vessel confirmed moving, blue one that is barely moving, grey one not yet confirmed either way, and orange one not heard from for 6 minutes. It is removed after 10 minutes.</li>
       <li><b>Movement lines:</b> a moving vessel gets a line from its bow showing where it will be after the time shown under the range (<b>VECT 2 min</b>, for example). A crossbar marks the end; a small chevron at the ring means the line carries on past the edge. The time grows with the range, from 15 seconds at 0.1 NM to 30 minutes at 20 NM. The line assumes the vessel keeps its course and speed, so it isn't a collision warning.</li>
-      <li><b>Names</b> show next to the 10 nearest vessels.</li>
+      <li><b>Names</b> are off to keep the radar clear. Tick <b>Show vessel names</b> in the AIS screen's settings to name the 10 nearest vessels.</li>
       <li><b>Info box:</b> tap <b>i</b> at the bottom right, or tap a vessel. The box shows its name, range, bearing, speed, course, and CPA/TCPA (closest point of approach and the time until then). The chosen vessel has yellow corner brackets on the radar. Use the arrows to step to the next or previous vessel by distance, and <b>×</b> to close the box. Names are hidden while it is open.</li>
     </ul>
   </section>

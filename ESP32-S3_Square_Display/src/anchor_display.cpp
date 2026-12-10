@@ -7,7 +7,7 @@
 //   - Boat arrow plotted relative to anchor using current GPS
 //   - Track dots (PSRAM ring buffer, one per 5 s)
 //   - Tap anywhere on map → set anchor lat/lon at tapped position
-//   - [Drop Here / Weigh anchor] button → set or clear anchor position
+//   - Drop here / Weigh anchor (arrow) button → set or clear anchor position
 //   - [−] / [+] buttons → adjust alarm radius in 5 m steps
 //   - [ALARM ON/OFF] toggle → arm/disarm buzzer
 //   - Status bar: distance, bearing, max-drift, radius
@@ -15,6 +15,7 @@
 // Scale: the alarm ring is always at ALARM_RING_R pixels from the screen
 // centre.  1 pixel = alarm_radius_m / ALARM_RING_R  metres.
 
+#include "display_button.h"
 #include "anchor_display.h"
 #include "screen_config_c_api.h"
 #include "signalk_config.h"
@@ -40,7 +41,7 @@
 
 // Bottom status/button band height
 #define STATUS_H        90
-static const int ANCHOR_BUTTON_SIZE = 44;
+static const int ANCHOR_BUTTON_SIZE = display_button::SIZE;
 
 // Map area height (above status band)
 #define MAP_H           (SCR_H - STATUS_H)
@@ -83,7 +84,9 @@ static lv_obj_t* a_depth_lbl[NUM_SCREENS];
 // Alarm toggle button label
 static lv_obj_t* a_alarm_lbl[NUM_SCREENS];
 
-static lv_obj_t* a_drop_lbl[NUM_SCREENS];
+static lv_obj_t* a_drop_lbl[NUM_SCREENS];    // caption under the drop/weigh button
+static lv_obj_t* a_drop_icon[NUM_SCREENS];   // glyph on the drop/weigh button
+static lv_obj_t* a_alarm_btn[NUM_SCREENS];
 
 // Radius label
 static lv_obj_t* a_radius_lbl[NUM_SCREENS];
@@ -273,34 +276,23 @@ static void update_radius_lbl(int n) {
 
 static void update_alarm_lbl(int n) {
     if (!a_alarm_lbl[n]) return;
-    lv_label_set_text(a_alarm_lbl[n],
-        g_state[n].alarm_armed ? "ALARM ON" : "ALARM OFF");
-    lv_obj_set_style_bg_color(lv_obj_get_parent(a_alarm_lbl[n]),
-        g_state[n].alarm_armed ? lv_color_make(180, 30, 30) : lv_color_make(20, 40, 60), 0);
+    lv_label_set_text(a_alarm_lbl[n], g_state[n].alarm_armed ? "Alarm on" : "Alarm off");
+    if (a_alarm_btn[n])
+        lv_obj_set_style_bg_color(a_alarm_btn[n],
+            g_state[n].alarm_armed ? lv_color_make(180, 30, 30) : display_button::fill_color(), 0);
 }
 
 static void update_drop_lbl(int n) {
     if (!a_drop_lbl[n]) return;
     bool has_anchor = !isnan(g_state[n].anchor_lat) && !isnan(g_state[n].anchor_lon);
-    lv_label_set_text(a_drop_lbl[n], has_anchor ? "Weigh anchor" : "Drop Here");
-    lv_obj_center(a_drop_lbl[n]);
+    lv_label_set_text(a_drop_lbl[n], has_anchor ? "Weigh anchor" : "Drop here");
+    if (a_drop_icon[n]) lv_label_set_text(a_drop_icon[n], has_anchor ? LV_SYMBOL_UPLOAD : LV_SYMBOL_DOWNLOAD);
 }
 
-static lv_obj_t* anchor_button(lv_obj_t* parent, int n, int x, int y, int width,
+static lv_obj_t* anchor_button(lv_obj_t* parent, int n, int x, int y,
                                const char* text, const lv_font_t* font,
                                lv_obj_t** label = nullptr) {
-    lv_obj_t* btn = lv_obj_create(parent);
-    lv_obj_remove_style_all(btn);
-    lv_obj_set_size(btn, width, ANCHOR_BUTTON_SIZE);
-    lv_obj_set_pos(btn, x, y);
-    lv_obj_set_style_radius(btn, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(btn, lv_color_make(20, 40, 60), 0);
-    lv_obj_set_style_bg_opa(btn, LV_OPA_90, 0);
-    lv_obj_set_style_border_color(btn, lv_color_make(70, 110, 150), 0);
-    lv_obj_set_style_border_width(btn, 2, 0);
-    lv_obj_set_ext_click_area(btn, 8);
-    lv_obj_add_flag(btn, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_clear_flag(btn, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICK_FOCUSABLE);
+    lv_obj_t* btn = display_button::create(parent, x, y, text, font, label);
     // Like AIS, a repeat click on the same button within 200 ms is contact
     // bounce. A click on a different button is always accepted.
     lv_obj_add_event_cb(btn, [](lv_event_t* e) {
@@ -312,12 +304,6 @@ static lv_obj_t* anchor_button(lv_obj_t* parent, int n, int x, int y, int width,
         a_last_click_btn[s] = target;
         if (bounce) lv_event_stop_processing(e);
     }, LV_EVENT_CLICKED, (void*)(intptr_t)n);
-    lv_obj_t* lbl = lv_label_create(btn);
-    lv_label_set_text(lbl, text);
-    lv_obj_set_style_text_font(lbl, font, 0);
-    lv_obj_set_style_text_color(lbl, lv_color_make(220, 235, 250), 0);
-    lv_obj_center(lbl);
-    if (label) *label = lbl;
     return btn;
 }
 
@@ -401,8 +387,7 @@ void anchor_display_create(int n) {
             { 368, 282, 4, LV_SYMBOL_HOME  },   // ⌂ Recentre anchor on boat
         };
         for (int d = 0; d < 5; d++) {
-            lv_obj_t* btn = anchor_button(a_bg[n], n, dp[d].x, dp[d].y,
-                                          ANCHOR_BUTTON_SIZE, dp[d].sym, LV_FONT_DEFAULT);
+            lv_obj_t* btn = anchor_button(a_bg[n], n, dp[d].x, dp[d].y, dp[d].sym, LV_FONT_DEFAULT);
             // user_data: screen index in upper byte, direction in lower byte
             lv_obj_set_user_data(btn, (void*)(intptr_t)((n << 8) | dp[d].dir));
             lv_obj_add_event_cb(btn, [](lv_event_t* e) {
@@ -441,32 +426,41 @@ void anchor_display_create(int n) {
     lv_obj_set_style_bg_opa(band, LV_OPA_COVER, 0);
     lv_obj_clear_flag(band, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
 
-    // Button row: [−] radius [+]  |  [Drop Here / Weigh anchor]  |  [ALARM ON/OFF]
-    int by = (STATUS_H - ANCHOR_BUTTON_SIZE) / 2;
+    // Button row: [−] radius [+]  |  [drop / weigh]  |  [alarm], all round
+    // buttons like the AIS screen's, with a caption under the two toggles
+    const int by = 10;
+    const int caption_y = by + ANCHOR_BUTTON_SIZE + 6;
+    auto caption = [&](int centre_x) {
+        lv_obj_t* l = lv_label_create(band);
+        lv_obj_set_style_text_color(l, lv_color_make(200, 200, 200), 0);
+        lv_obj_set_style_text_font(l, &inter_16, 0);
+        lv_obj_set_width(l, 120);
+        lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_pos(l, centre_x - 60, caption_y);
+        return l;
+    };
 
-    // [−] button
-    lv_obj_t* btn_minus = anchor_button(band, n, 8, by, ANCHOR_BUTTON_SIZE, "-", &inter_24);
+    lv_obj_t* btn_minus = anchor_button(band, n, 8, by, "-", &inter_24);
 
-    // Radius label (between ± buttons, left cluster)
     a_radius_lbl[n] = lv_label_create(band);
     lv_obj_set_style_text_color(a_radius_lbl[n], lv_color_white(), 0);
     lv_obj_set_style_text_font(a_radius_lbl[n], &inter_16, 0);
-    lv_obj_set_pos(a_radius_lbl[n], 60, by + 14);
+    lv_obj_set_pos(a_radius_lbl[n], 60, by + 12);
     update_radius_lbl(n);
 
-    // [+] button
-    lv_obj_t* btn_plus = anchor_button(band, n, 116, by, ANCHOR_BUTTON_SIZE, "+", &inter_24);
+    lv_obj_t* btn_plus = anchor_button(band, n, 116, by, "+", &inter_24);
 
-    // [Drop Here / Weigh anchor] button — horizontally centred
-    lv_obj_t* btn_drop = anchor_button(band, n, SCR_W / 2 - 60, by, 120, "",
-                                       &inter_16, &a_drop_lbl[n]);
+    const int drop_x = SCR_W / 2 - ANCHOR_BUTTON_SIZE / 2;
+    lv_obj_t* btn_drop = anchor_button(band, n, drop_x, by, LV_SYMBOL_DOWNLOAD,
+                                       LV_FONT_DEFAULT, &a_drop_icon[n]);
+    a_drop_lbl[n] = caption(SCR_W / 2);
     update_drop_lbl(n);
 
-    // [ALARM ON/OFF] button — right edge
-    lv_obj_t* btn_alarm = anchor_button(band, n, SCR_W - 128, by, 120, "",
-                                        &inter_16, &a_alarm_lbl[n]);
+    // Far enough from the edge that the caption under it fits on screen
+    const int alarm_x = SCR_W - 70 - ANCHOR_BUTTON_SIZE / 2;
+    lv_obj_t* btn_alarm = a_alarm_btn[n] = anchor_button(band, n, alarm_x, by, LV_SYMBOL_BELL, LV_FONT_DEFAULT);
+    a_alarm_lbl[n] = caption(SCR_W - 70);
     update_alarm_lbl(n);
-    lv_obj_center(a_alarm_lbl[n]);
 
     // ── Event callbacks (lambdas via user_data = screen index) ────────────────
     // [−] radius
@@ -493,7 +487,7 @@ void anchor_display_create(int n) {
         }
     }, LV_EVENT_CLICKED, NULL);
 
-    // [Drop Here / Weigh anchor]
+    // Drop here / Weigh anchor
     lv_obj_set_user_data(btn_drop, (void*)(intptr_t)n);
     lv_obj_add_event_cb(btn_drop, [](lv_event_t* e) {
         int s = (int)(intptr_t)lv_obj_get_user_data(lv_event_get_target(e));
@@ -699,7 +693,7 @@ void anchor_display_update(int n, float own_lat, float own_lon,
     if (!has_gps) {
         snprintf(buf, sizeof(buf), "No GPS");
     } else if (!has_anchor) {
-        snprintf(buf, sizeof(buf), "Tap map or Drop Here to set anchor");
+        snprintf(buf, sizeof(buf), "Tap map or Drop here to set anchor");
     } else {
         float brg_from = isnan(brg_to_anchor) ? 0.0f :
             fmodf(brg_to_anchor + 180.0f, 360.0f);  // bearing FROM anchor
@@ -730,6 +724,8 @@ void anchor_display_destroy(int n) {
     a_status_lbl[n] = NULL;
     a_alarm_lbl[n]  = NULL;
     a_drop_lbl[n]   = NULL;
+    a_drop_icon[n]  = NULL;
+    a_alarm_btn[n]  = NULL;
     a_radius_lbl[n] = NULL;
     a_depth_lbl[n]  = NULL;
     a_depth_lbl_used[n] = false;

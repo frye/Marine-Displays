@@ -11,6 +11,7 @@
 #include "screen_config_c_api.h"
 #include "network_setup.h"
 #include "unit_convert.h"
+#include "display_button.h"
 #include <Arduino.h>
 #include <math.h>
 #include <HTTPClient.h>
@@ -134,7 +135,6 @@ static lv_obj_t* a_card_status[NUM_SCREENS] = {};
 static lv_obj_t* a_card_count[NUM_SCREENS]  = {};
 
 enum AisTouch { TOUCH_NONE, TOUCH_RADAR, TOUCH_INFO, TOUCH_CLOSE, TOUCH_PREV, TOUCH_NEXT };
-static const int AIS_BUTTON_SIZE = 44;
 static const int TAP_SLOP_PX = 15;  // more movement than this is a swipe, not a tap
 static const uint32_t TAP_BOUNCE_MS = 200;  // re-press sooner than this is contact bounce
 static const int TAP_HIT_PX  = 24;  // how close a tap must be to a vessel
@@ -315,24 +315,10 @@ static void zoom_btn_cb(lv_event_t* e) {
 }
 
 static lv_obj_t* make_zoom_btn(int n, int plus) {
-    lv_obj_t* b = lv_btn_create(a_bg[n]);
-    lv_obj_set_size(b, 56, 56);
-    // Top right: the bottom right corner has the vessel info box
-    lv_obj_align(b, LV_ALIGN_TOP_RIGHT, -8, plus ? 8 : 72);
-    lv_obj_set_style_radius(b, 10, 0);
-    lv_obj_set_style_bg_color(b, lv_color_make(0, 40, 20), 0);
-    lv_obj_set_style_bg_opa(b, LV_OPA_70, 0);
-    lv_obj_set_style_bg_color(b, lv_color_make(40, 100, 40), LV_STATE_PRESSED);
-    lv_obj_set_style_border_color(b, lv_color_make(100, 200, 100), 0);
-    lv_obj_set_style_border_width(b, 2, 0);
-    lv_obj_set_style_shadow_width(b, 0, 0);
-    lv_obj_set_style_opa(b, LV_OPA_40, LV_STATE_DISABLED);
-    lv_obj_clear_flag(b, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_t* l = lv_label_create(b);
-    lv_label_set_text(l, plus ? "+" : "-");
-    lv_obj_set_style_text_font(l, &inter_24, 0);
-    lv_obj_set_style_text_color(l, lv_color_make(100, 200, 100), 0);
-    lv_obj_center(l);
+    // Top right, above each other: the bottom right corner has the info button
+    const int x = 480 - 8 - display_button::SIZE;
+    const int y = plus ? 8 : 8 + display_button::SIZE + display_button::GAP;
+    lv_obj_t* b = display_button::create(a_bg[n], x, y, plus ? "+" : "-", &inter_24);
     lv_obj_add_event_cb(b, zoom_btn_cb, LV_EVENT_ALL, (void*)(intptr_t)(n * 2 + plus));
     return b;
 }
@@ -431,33 +417,22 @@ static void ais_touchable(lv_obj_t* obj, int n, int role) {
     lv_obj_add_event_cb(obj, ais_touch_cb, LV_EVENT_ALL, (void*)(intptr_t)((n << 8) | role));
 }
 
-static lv_obj_t* ais_round_btn(lv_obj_t* parent, int n, int role, int x, int y, int size,
+static lv_obj_t* ais_round_btn(lv_obj_t* parent, int n, int role, int x, int y,
                                const char* text, const lv_font_t* font) {
-    lv_obj_t* btn = lv_obj_create(parent);
-    lv_obj_remove_style_all(btn);
-    lv_obj_set_size(btn, size, size);
-    lv_obj_set_pos(btn, x, y);
-    lv_obj_set_style_radius(btn, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(btn, lv_color_make(20, 40, 60), 0);
-    lv_obj_set_style_bg_opa(btn, LV_OPA_90, 0);
-    lv_obj_set_style_border_color(btn, lv_color_make(70, 110, 150), 0);
-    lv_obj_set_style_border_width(btn, 2, 0);
-    lv_obj_set_ext_click_area(btn, 8);
+    lv_obj_t* btn = display_button::create(parent, x, y, text, font);
     ais_touchable(btn, n, role);
-    lv_obj_t* lbl = lv_label_create(btn);
-    lv_label_set_text(lbl, text);
-    lv_obj_set_style_text_font(lbl, font, 0);
-    lv_obj_set_style_text_color(lbl, lv_color_make(220, 235, 250), 0);
-    lv_obj_center(lbl);
     return btn;
 }
 
 static void ais_info_create(int n) {
     const lv_color_t key_col = lv_color_make(140, 170, 200);
 
-    a_info_btn[n] = ais_round_btn(a_bg[n], n, TOUCH_INFO, 480 - 52, 480 - 52, AIS_BUTTON_SIZE, "i", &inter_24);
-    a_prev_btn[n] = ais_round_btn(a_bg[n], n, TOUCH_PREV, 6, 220, 40, LV_SYMBOL_LEFT, LV_FONT_DEFAULT);
-    a_next_btn[n] = ais_round_btn(a_bg[n], n, TOUCH_NEXT, 434, 220, 40, LV_SYMBOL_RIGHT, LV_FONT_DEFAULT);
+    const int edge = 480 - 8 - display_button::SIZE;
+    const int mid = 240 - display_button::SIZE / 2;
+    a_info_btn[n] = ais_round_btn(a_bg[n], n, TOUCH_INFO, edge, edge, "i", &inter_24);
+    a_prev_btn[n] = ais_round_btn(a_bg[n], n, TOUCH_PREV, 6, mid, LV_SYMBOL_LEFT, LV_FONT_DEFAULT);
+    a_next_btn[n] = ais_round_btn(a_bg[n], n, TOUCH_NEXT, 480 - 6 - display_button::SIZE, mid,
+                                  LV_SYMBOL_RIGHT, LV_FONT_DEFAULT);
 
     lv_obj_t* card = a_card[n] = lv_obj_create(a_bg[n]);
     lv_obj_remove_style_all(card);
@@ -482,7 +457,7 @@ static void ais_info_create(int n) {
     lv_label_set_long_mode(a_card_title[n], LV_LABEL_LONG_DOT);
     lv_obj_set_width(a_card_title[n], 156);
 
-    ais_round_btn(card, n, TOUCH_CLOSE, 180, 6, AIS_BUTTON_SIZE, "x", &inter_24);
+    ais_round_btn(card, n, TOUCH_CLOSE, 180, 6, "x", &inter_24);
 
     static const char* const keys[6] = {"RANGE", "SOG", "CPA", "BEARING", "COG", "TCPA"};
     for (int i = 0; i < 6; ++i) {
@@ -682,7 +657,7 @@ void ais_display_create(int n) {
     lv_color_t grey  = lv_color_make(200, 200, 200);
     make_label(a_range_lbl[n], "",        green, LV_ALIGN_TOP_LEFT,     8,   8);
     make_label(a_vect_lbl[n],  "",        green, LV_ALIGN_TOP_LEFT,     8,  28);
-    make_label(a_tgt_lbl[n],   "TGT: 0", green, LV_ALIGN_TOP_RIGHT,  -72,  8);
+    make_label(a_tgt_lbl[n],   "TGT: 0", green, LV_ALIGN_TOP_RIGHT,  -64,  8);
     make_label(a_cog_lbl[n],   "COG ---", grey,  LV_ALIGN_BOTTOM_LEFT,  8, -28);
     make_label(a_sog_lbl[n],   "SOG ---", grey,  LV_ALIGN_BOTTOM_LEFT,  8,  -8);
 
@@ -909,10 +884,12 @@ void ais_display_update(int n, float own_lat, float own_lon,
         set_shown(a_bracket[n][c], sel >= 0);
     }
 
-    // Name the nearest AIS_MAX_NAMES, so a busy plot doesn't fill with text.
-    // No names while the info card is open: it names the selected vessel.
+    // Names are off unless the screen's settings turn them on. Then only the
+    // nearest AIS_MAX_NAMES are named, so a busy plot doesn't fill with text,
+    // and none while the info card is open: it names the selected vessel.
+    bool names = ais_show_names(n) && !info.open;
     for (int t = 0; t < AIS_MAX_DRAWN; t++)
-        set_shown(a_tgt_name[n][t], !info.open && t < shown && t < AIS_MAX_NAMES);
+        set_shown(a_tgt_name[n][t], names && t < shown && t < AIS_MAX_NAMES);
 
     // ── Info labels ──────────────────────────────────────────────────────────
     char buf[24];

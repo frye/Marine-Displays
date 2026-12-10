@@ -19,7 +19,7 @@ It features:
 - Graph display with the option for an additional data source & data retained while device is powered
 - Navigation Display with heading & Dual data fields
 - Position and Time display
-- AIS Radar display, with ranges from 0.1 to 20 NM including 0.25 NM. Up to 150 vessels are tracked and the nearest 50 in range are drawn; the nearest 10 are named. A SOG report above 0.5 kn turns a vessel green and marks it UNDERWAY immediately. Speeds above 0.3 through 0.5 kn need two fresh reports for green; two reports at or below 0.2 kn turn it blue. Between thresholds it keeps its confirmed colour. Grey means motion is unconfirmed or SOG is unknown; orange means lost (no position for 6 minutes) and takes priority over motion colours. A vessel is removed after 10 minutes. Tap the "i" button in the bottom-right corner, or tap a vessel, to open the vessel info box: the selected vessel is bracketed in yellow, ◀ ▶ step through vessels nearest first, and the card shows name, range, bearing, SOG, COG, CPA, TCPA and n/N. Names on the plot are hidden while the card is open. × closes it again.
+- AIS Radar display, with ranges from 0.1 to 20 NM including 0.25 NM. Up to 150 vessels are tracked and the nearest 50 in range are drawn. Names on the plot are off by default; "Show vessel names" in the AIS screen settings names the nearest 10. A SOG report above 0.5 kn turns a vessel green and marks it UNDERWAY immediately. Speeds above 0.3 through 0.5 kn need two fresh reports for green; two reports at or below 0.2 kn turn it blue. Between thresholds it keeps its confirmed colour. Grey means motion is unconfirmed or SOG is unknown; orange means lost (no position for 6 minutes) and takes priority over motion colours. A vessel is removed after 10 minutes. Tap the "i" button in the bottom-right corner, or tap a vessel, to open the vessel info box: the selected vessel is bracketed in yellow, ◀ ▶ step through vessels nearest first, and the card shows name, range, bearing, SOG, COG, CPA, TCPA and n/N. Names on the plot are hidden while the card is open. × closes it again.
 - Dimming with night mode, display sleep options
 - Unit conversions
 - OTA updates
@@ -35,10 +35,12 @@ glitches the picture. The web settings show the same selection.
 
 ### Anchor controls
 
-Anchor Watch uses AIS-style blue-bordered controls: 44-pixel round radius and
-nudge buttons, with matching pill buttons for Drop Here/Weigh anchor and Alarm.
-The nudge buttons are spaced apart for touch; radius steps and limits, anchor
-placement, and alarm behavior are unchanged. An armed alarm still turns red.
+Every on-screen button on the AIS and Anchor screens is the same 44-pixel round,
+blue-bordered button as the AIS "i" button (shared/DisplayUi/src/display_button.h).
+On Anchor Watch, Drop here/Weigh anchor is an arrow button and the alarm is a bell
+button, each with a caption underneath. The nudge buttons are spaced apart for
+touch; radius steps and limits, anchor placement, and alarm behavior are
+unchanged. An armed alarm still turns red.
 As on AIS, a repeat tap on the same button within 200 ms is treated as contact
 bounce; taps on different buttons are never filtered.
 
