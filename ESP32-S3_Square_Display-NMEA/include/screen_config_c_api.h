@@ -103,7 +103,7 @@ typedef struct {
 	char gauge_num_center_path[128]; // Signal K path for center number
 	uint8_t gauge_num_center_font_size; // NumberFontSize for center number
 	char gauge_num_center_font_color[8]; // Hex color for center number
-	uint8_t graph_chart_type;         // GraphChartType for graph display (bit 7: AIS show names)
+	uint8_t graph_chart_type;         // GraphChartType for graph display (bit 7: AIS show names, bit 6: AIS hide stationary)
 	uint8_t graph_time_range;         // GraphTimeRange for graph time window
 	char graph_path_2[128];           // Signal K path for second graph series
 	char graph_color_2[8];            // Hex color for second graph series
@@ -117,11 +117,13 @@ typedef struct {
 // Expose the screen_configs array (NUM_SCREENS entries, in PSRAM) to C files
 extern ScreenConfig* screen_configs;
 
-// AIS screens keep "Show vessel names" in bit 7 of graph_chart_type, like the
-// AIS range in graph_time_range, so ScreenConfig keeps its saved size. Graph
-// chart types only use 0-2, so a saved config without the setting reads as off.
-#define AIS_SHOW_NAMES_BIT     0x80
-#define GRAPH_CHART_TYPE_MASK  0x7F
+// AIS screens keep "Show vessel names" in bit 7 of graph_chart_type and "Hide
+// stationary vessels" in bit 6, like the AIS range in graph_time_range, so
+// ScreenConfig keeps its saved size. Graph chart types only use 0-2, so a saved
+// config without these settings reads as off.
+#define AIS_SHOW_NAMES_BIT       0x80
+#define AIS_HIDE_STATIONARY_BIT  0x40
+#define GRAPH_CHART_TYPE_MASK    0x3F
 
 static inline int ais_show_names_cfg(const ScreenConfig* cfg) {
 	return (cfg->graph_chart_type & AIS_SHOW_NAMES_BIT) != 0;
@@ -130,6 +132,15 @@ static inline int ais_show_names_cfg(const ScreenConfig* cfg) {
 static inline void ais_set_show_names_cfg(ScreenConfig* cfg, int on) {
 	if (on) cfg->graph_chart_type |= AIS_SHOW_NAMES_BIT;
 	else    cfg->graph_chart_type &= (uint8_t)~AIS_SHOW_NAMES_BIT;
+}
+
+static inline int ais_hide_stationary_cfg(const ScreenConfig* cfg) {
+	return (cfg->graph_chart_type & AIS_HIDE_STATIONARY_BIT) != 0;
+}
+
+static inline void ais_set_hide_stationary_cfg(ScreenConfig* cfg, int on) {
+	if (on) cfg->graph_chart_type |= AIS_HIDE_STATIONARY_BIT;
+	else    cfg->graph_chart_type &= (uint8_t)~AIS_HIDE_STATIONARY_BIT;
 }
 
 #ifdef __cplusplus
