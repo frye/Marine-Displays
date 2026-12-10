@@ -84,7 +84,34 @@ Build and upload instructions:
 1. Install PlatformIO and required toolchains.
 2. Open the project root and run `pio run` then `pio run --target upload`.
 
-From the repository root, compile `tools\test_ais_range.cpp` with `ESP32-S3_Square_Display-NMEA\src` on the include path and run the resulting executable to check the AIS range settings. `tools\test_ais_select.cpp` is built the same way and checks the vessel info box selection, stepping, tap hit-testing and CPA/TCPA.
+### AIS movement vectors
+
+Moving AIS targets get a thin line from the bow along their reported course
+over ground. The line ends where the boat would be after a fixed time at its
+reported speed, so a faster boat has a longer line. Every target uses the same
+time, and that time follows the range so lines stay readable when you zoom.
+The current time is shown under the range, for example `VECT 2 min`.
+
+| Range | 0.1 NM | 0.25 NM | 0.5 NM | 1 NM | 2 NM | 5 NM | 10 NM | 20 NM |
+|---|---|---|---|---|---|---|---|---|
+| Vector time | 15 s | 30 s | 1 min | 2 min | 3 min | 8 min | 15 min | 30 min |
+
+A short crossbar marks the projected position. If the projection runs past
+the outer ring, the line stops at the ring with a small open chevron instead,
+meaning it continues beyond the plot. Lines are drawn behind all vessel
+symbols and your own boat, never stretched to look longer, and omitted when
+less than 3 pixels would show beyond the bow. Only the nearest 50 targets,
+the ones drawn, get a vector.
+
+Only confirmed moving targets with a valid COG and SOG get a vector. Lost,
+stationary, unconfirmed and unknown-motion targets keep their symbols without
+one. A vector assumes constant course and speed: it is not a predicted
+manoeuvre, a collision warning or motion relative to your own boat. There are
+no vector settings.
+
+### Host checks
+
+From the repository root, compile `tools\test_ais_range.cpp` with `ESP32-S3_Square_Display-NMEA\src` on the include path and run the resulting executable to check the AIS range settings and movement vector geometry. `tools\test_ais_select.cpp` is built the same way and checks the vessel info box selection, stepping, tap hit-testing and CPA/TCPA.
 
 Build `tools\test_ais_targets.cpp` with `src\ais_targets.cpp` and the same include path to check motion confirmation, source freshness and target lifetimes. Motion evidence is per vessel, not per redraw. A reading between thresholds interrupts a pending transition; a single spike at or below 0.5 kn cannot turn a stationary boat green. Missing SOG clears confirmation. Recovery after loss or an NMEA0183 reconnect starts a new confirmation sequence; the override above 0.5 kn still applies immediately. Slow Class B targets may take about three minutes between reports, so low-speed confirmation is not immediate. Blue means low observed speed, not proof that the boat is docked. Reported SOG and CPA/TCPA are not filtered by the colour classifier.
 

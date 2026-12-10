@@ -2,6 +2,7 @@
 #include "ais_display.h"
 #include "ais_targets.h"
 #include "ais_select.h"
+#include "ais_vector.h"
 #include "display_refresh.h"
 #include "canvas_render.h"
 #include "LVGL_Driver.h"
@@ -68,6 +69,7 @@ static bool          g_ais_self_key_failed = false;
 static lv_obj_t*   a_bg[NUM_SCREENS]        = {};
 static lv_obj_t*   a_touch[NUM_SCREENS]     = {};   // transparent layer: taps on vessels
 static lv_obj_t*   a_range_lbl[NUM_SCREENS] = {};
+static lv_obj_t*   a_vect_lbl[NUM_SCREENS]  = {};
 static lv_obj_t*   a_sog_lbl[NUM_SCREENS]   = {};
 static lv_obj_t*   a_cog_lbl[NUM_SCREENS]   = {};
 static lv_obj_t*   a_tgt_lbl[NUM_SCREENS]   = {};
@@ -88,6 +90,13 @@ static lv_obj_t*  (*a_tgt_name)[AIS_MAX_DRAWN] = psram_array<lv_obj_t*[AIS_MAX_D
 static uint16_t   (*a_tgt_col)[AIS_MAX_DRAWN]  = psram_array<uint16_t[AIS_MAX_DRAWN]>(NUM_SCREENS);
 // Triangle points for each target's line object (LVGL keeps the pointer)
 static lv_point_t (*a_tgt_pts)[AIS_MAX_DRAWN][4] = psram_array<lv_point_t[AIS_MAX_DRAWN][4]>(NUM_SCREENS);
+// Movement vectors (ais_vector.h): a line from the bow and its end marker, a
+// tick or a chevron. Created before the symbols so they stay behind them.
+static lv_obj_t*  (*a_vec_line)[AIS_MAX_DRAWN] = psram_array<lv_obj_t*[AIS_MAX_DRAWN]>(NUM_SCREENS);
+static lv_obj_t*  (*a_vec_mark)[AIS_MAX_DRAWN] = psram_array<lv_obj_t*[AIS_MAX_DRAWN]>(NUM_SCREENS);
+static ais_vector::Vector (*a_vec)[AIS_MAX_DRAWN] = psram_array<ais_vector::Vector[AIS_MAX_DRAWN]>(NUM_SCREENS);
+static lv_point_t (*a_vec_pts)[AIS_MAX_DRAWN][2]  = psram_array<lv_point_t[AIS_MAX_DRAWN][2]>(NUM_SCREENS);
+static lv_point_t (*a_mark_pts)[AIS_MAX_DRAWN][3] = psram_array<lv_point_t[AIS_MAX_DRAWN][3]>(NUM_SCREENS);
 
 // ─── Redraw state (module scope so create() can force a redraw) ──────────────
 static unsigned long a_last_redraw[NUM_SCREENS] = {};
@@ -232,6 +241,32 @@ static void build_rings(int n, uint8_t range_id) {
         a_ring[n][r - 1] = c;
     }
     a_ring_range[n] = range_id;
+}
+
+// Show a target's movement vector, moving its line objects only when it changed
+static void set_vector(int n, int t, const ais_vector::Vector& v) {
+    lv_obj_t* ln = a_vec_line[n][t];
+    lv_obj_t* mk = a_vec_mark[n][t];
+    if (v == a_vec[n][t]) return;
+    a_vec[n][t] = v;
+    lv_obj_invalidate(ln);   // clear the old line and marker
+    lv_obj_invalidate(mk);
+    set_shown(ln, v.shown);
+    int marks = v.end == ais_vector::End::Tick ? 2 : v.end == ais_vector::End::Chevron ? 3 : 0;
+    set_shown(mk, v.shown && marks > 0);
+    if (!v.shown) return;
+    int mx = std::min(v.x1, v.x2), my = std::min(v.y1, v.y2);
+    a_vec_pts[n][t][0] = {(lv_coord_t)(v.x1 - mx), (lv_coord_t)(v.y1 - my)};
+    a_vec_pts[n][t][1] = {(lv_coord_t)(v.x2 - mx), (lv_coord_t)(v.y2 - my)};
+    lv_line_set_points(ln, a_vec_pts[n][t], 2);
+    lv_obj_set_pos(ln, mx, my);
+    if (!marks) return;
+    mx = v.mx[0]; my = v.my[0];
+    for (int i = 1; i < marks; ++i) { mx = std::min<int>(mx, v.mx[i]); my = std::min<int>(my, v.my[i]); }
+    for (int i = 0; i < marks; ++i)
+        a_mark_pts[n][t][i] = {(lv_coord_t)(v.mx[i] - mx), (lv_coord_t)(v.my[i] - my)};
+    lv_line_set_points(mk, a_mark_pts[n][t], marks);
+    lv_obj_set_pos(mk, mx, my);
 }
 
 // ─── Range buttons ───────────────────────────────────────────────────────────
@@ -514,7 +549,7 @@ void ais_display_create(int n) {
 
     if (!g_ais_mutex) g_ais_mutex = xSemaphoreCreateMutex();
     if (!g_ais_mutex || !g_ais_store.capacity() || !g_ais_draw || !a_tgt_line || !a_tgt_name
-        || !a_tgt_col || !a_tgt_pts) {
+        || !a_tgt_col || !a_tgt_pts || !a_vec_line || !a_vec_mark || !a_vec || !a_vec_pts || !a_mark_pts) {
         Serial.println("[AIS] target store, snapshot or mutex allocation failed");
         return;
     }
@@ -577,6 +612,15 @@ void ais_display_create(int n) {
     lv_line_set_points(xh, xhair_h_pts, 2);
     lv_obj_set_pos(xh, DISPLAY_CX - PLOT_RADIUS, DISPLAY_CY);
 
+    // Movement vectors, behind own ship and every target symbol
+    for (int t = 0; t < AIS_MAX_DRAWN; t++) {
+        a_vec_line[n][t] = make_line(a_bg[n], col_moving(), 1);
+        a_vec_mark[n][t] = make_line(a_bg[n], col_moving(), 1);
+        lv_obj_add_flag(a_vec_line[n][t], LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(a_vec_mark[n][t], LV_OBJ_FLAG_HIDDEN);
+        memset(&a_vec[n][t], 0, sizeof(a_vec[n][t]));
+    }
+
     // Own ship (centre, pointing up)
     lv_obj_t* own = make_line(a_bg[n], lv_color_white(), 2);
     lv_line_set_points(own, own_pts, 5);
@@ -627,6 +671,7 @@ void ais_display_create(int n) {
     lv_color_t green = lv_color_make(100, 200, 100);
     lv_color_t grey  = lv_color_make(200, 200, 200);
     make_label(a_range_lbl[n], "",        green, LV_ALIGN_TOP_LEFT,     8,   8);
+    make_label(a_vect_lbl[n],  "",        green, LV_ALIGN_TOP_LEFT,     8,  28);
     make_label(a_tgt_lbl[n],   "TGT: 0", green, LV_ALIGN_TOP_RIGHT,  -72,  8);
     make_label(a_cog_lbl[n],   "COG ---", grey,  LV_ALIGN_BOTTOM_LEFT,  8, -28);
     make_label(a_sog_lbl[n],   "SOG ---", grey,  LV_ALIGN_BOTTOM_LEFT,  8,  -8);
@@ -779,10 +824,14 @@ void ais_display_update(int n, float own_lat, float own_lon,
 
     ais_select::Plotted* plotted = a_plotted[n];
     size_t plot_count = 0;
+    const ais_vector::Plot vector_plot = {DISPLAY_CX, DISPLAY_CY, PLOT_RADIUS, range_m, rot,
+                                          (float)ais_vector::horizon(range_id).seconds, TARGET_SIZE};
+    static const ais_vector::Vector no_vector = {};
     for (int t = 0; t < AIS_MAX_DRAWN; t++) {
         lv_obj_t* ln = a_tgt_line[n][t];
         if (t >= shown) {
             set_shown(ln, false);
+            set_vector(n, t, no_vector);
             continue;
         }
         const AisDrawTarget& tg = g_ais_draw[t];
@@ -819,6 +868,7 @@ void ais_display_update(int n, float own_lat, float own_lon,
             a_tgt_col[n][t] = col.full;
         }
         set_shown(ln, true);
+        set_vector(n, t, ais_vector::project(vector_plot, tx, ty, tg.motion, tg.lost, tg.cog, tg.sog));
 
         // Name under the triangle (shown below for the nearest ones)
         char id[12];
@@ -857,6 +907,7 @@ void ais_display_update(int n, float own_lat, float own_lon,
     // ── Info labels ──────────────────────────────────────────────────────────
     char buf[24];
     canvas_label_if_changed(a_range_lbl[n], range->label);
+    canvas_label_if_changed(a_vect_lbl[n], ais_vector::horizon(range_id).label);
     snprintf(buf, sizeof(buf), "TGT: %d", visible_count);
     canvas_label_if_changed(a_tgt_lbl[n], buf);
     char sog_text[16];
@@ -890,6 +941,7 @@ void ais_display_destroy(int n) {
     if (a_bg[n]) { lv_obj_del(a_bg[n]); a_bg[n] = NULL; }   // deletes all children
     a_touch[n] = NULL;
     a_range_lbl[n] = NULL;
+    a_vect_lbl[n] = NULL;
     a_sog_lbl[n] = NULL;
     a_cog_lbl[n] = NULL;
     a_tgt_lbl[n] = NULL;
@@ -900,6 +952,8 @@ void ais_display_destroy(int n) {
     for (auto& b : a_bracket[n]) b = NULL;
     if (a_tgt_line && a_tgt_name)
         for (int t = 0; t < AIS_MAX_DRAWN; t++) { a_tgt_line[n][t] = NULL; a_tgt_name[n][t] = NULL; }
+    if (a_vec_line && a_vec_mark)
+        for (int t = 0; t < AIS_MAX_DRAWN; t++) { a_vec_line[n][t] = NULL; a_vec_mark[n][t] = NULL; }
     a_swipe[n] = NULL;
     a_info_btn[n] = a_card[n] = a_prev_btn[n] = a_next_btn[n] = NULL;
     a_card_title[n] = a_card_status[n] = a_card_count[n] = NULL;
