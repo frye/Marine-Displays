@@ -25,6 +25,15 @@ It features:
 - OTA updates
 - NMEA 2000 over WiFi from a gateway — see below
 
+### Anchor controls
+
+Anchor Watch uses AIS-style blue-bordered controls: 44-pixel round radius and
+nudge buttons, with matching pill buttons for Drop Here/Weigh anchor and Alarm.
+The nudge buttons are spaced apart for touch; radius steps and limits, anchor
+placement, and alarm behavior are unchanged. An armed alarm still turns red.
+As on AIS, a repeat tap on the same button within 200 ms is treated as contact
+bounce; taps on different buttons are never filtered.
+
 ### NMEA 2000 over WiFi
 
 For firmware development without hardware, use the [browser simulator](../simulator/README.md). It runs this project's normal merged firmware image with virtual display/touch/SD hardware and TCP or UDP gateway input, without a CAN connection.
