@@ -972,10 +972,10 @@ static void handle_ais_class_a_pos(const tN2kMsg& msg) {       // PGN 129038
                           lat, lon, accuracy, raim, seconds,
                           cog, sog, heading, rot, navStatus,
                           aisInfo, sid)) {
-        double cog_deg = !N2kIsNA(cog)  ? RadToDeg(cog)  : 0.0;
-        double sog_kn  = !N2kIsNA(sog)  ? sog * 3600.0 / 1852.0 : 0.0;  // m/s → knots
+        double cog_deg = !N2kIsNA(cog)  ? RadToDeg(cog)  : NAN;
+        double sog_kn  = !N2kIsNA(sog)  ? sog * 3600.0 / 1852.0 : NAN;  // m/s → knots
         if (!N2kIsNA(lat) && !N2kIsNA(lon))
-            ais_n2k_update_position(userID, lat, lon, cog_deg, sog_kn);
+            ais_update_position_report(userID, lat, lon, cog_deg, sog_kn, seconds);
     }
 }
 
@@ -992,10 +992,10 @@ static void handle_ais_class_b_pos(const tN2kMsg& msg) {       // PGN 129039
                           lat, lon, accuracy, raim, seconds,
                           cog, sog, aisInfo, heading,
                           unit, display, dsc, band, msg22, mode, state, sid)) {
-        double cog_deg = !N2kIsNA(cog)  ? RadToDeg(cog)  : 0.0;
-        double sog_kn  = !N2kIsNA(sog)  ? sog * 3600.0 / 1852.0 : 0.0;
+        double cog_deg = !N2kIsNA(cog)  ? RadToDeg(cog)  : NAN;
+        double sog_kn  = !N2kIsNA(sog)  ? sog * 3600.0 / 1852.0 : NAN;
         if (!N2kIsNA(lat) && !N2kIsNA(lon))
-            ais_n2k_update_position(userID, lat, lon, cog_deg, sog_kn);
+            ais_update_position_report(userID, lat, lon, cog_deg, sog_kn, seconds);
     }
 }
 

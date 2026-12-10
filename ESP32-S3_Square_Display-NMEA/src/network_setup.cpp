@@ -89,6 +89,7 @@ extern "C" void show_fallback_error_screen_if_needed() {
 #include "esp_log.h"
 #include "needle_style.h"
 #include "TCA9554PWR.h"
+#include "ais_range_presets.h"
 
 static const char *TAG_SETUP = "network_setup";
 
@@ -1847,11 +1848,10 @@ void handle_gauges_screen() {
     if (displayType == DISPLAY_TYPE_AIS) {
     html += "<h4>AIS Radar Settings</h4>";
     html += "<div style='margin-bottom:8px;'><label>Range: <select name='ais_range_" + String(s) + "'>";
-    const char* aisRangeNames[] = {"0.1 NM","0.5 NM","1 NM","2 NM","5 NM","10 NM","20 NM"};
-    for (int ar = 0; ar < 7; ar++) {
-        html += "<option value='" + String(ar) + "'";
-        if (screen_configs[s].graph_time_range == ar) html += " selected";
-        html += ">" + String(aisRangeNames[ar]) + "</option>";
+    for (AisRange range : ais_range_options) {
+        html += "<option value='" + String((int)range) + "'";
+        if (screen_configs[s].graph_time_range == range) html += " selected";
+        html += ">" + String(ais_range_preset(static_cast<uint8_t>(range))->label) + "</option>";
     }
     html += "</select></label></div>";
     html += "<div style='margin-bottom:8px;'>";

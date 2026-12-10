@@ -885,8 +885,8 @@ extern "C" void update_needles_for_screen(int screen_num) {
         return;
     } else if (screen_configs[screen_idx].display_type == DISPLAY_TYPE_ANCHOR) {
         // Anchor alarm — own-boat GPS position + COG/SOG
-        float own_cog_deg = get_sensor_value_by_path(String((int)N2K_COG));
-        float own_sog_ms  = get_sensor_value_by_path(String((int)N2K_SOG));
+        float own_cog_deg = get_live_value_by_path(String((int)N2K_COG));
+        float own_sog_ms  = get_live_value_by_path(String((int)N2K_SOG));
         // Depth source is stored in number_path as N2K field ID string (empty = none)
         float depth_m = NAN;
         if (screen_configs[screen_idx].number_path[0] != '\0') {
@@ -904,12 +904,12 @@ extern "C" void update_needles_for_screen(int screen_num) {
             uint16_t sk_port = get_signalk_server_port();
             ais_fetch_targets(sk_ip.c_str(), sk_port);
         }
-        // Own-boat nav data: COG/SOG/heading from sensor map
-        float own_cog_deg = get_sensor_value_by_path(String((int)N2K_COG));
-        float own_sog_ms  = get_sensor_value_by_path(String((int)N2K_SOG));
-        float own_hdg_deg = get_sensor_value_by_path(String((int)N2K_HEADING));
+        // Own-boat nav data: COG/SOG/heading, NaN once older than "No data after"
+        float own_cog_deg = get_live_value_by_path(String((int)N2K_COG));
+        float own_sog_ms  = get_live_value_by_path(String((int)N2K_SOG));
+        float own_hdg_deg = get_live_value_by_path(String((int)N2K_HEADING));
         float own_cog = own_cog_deg;  // already degrees
-        float own_sog = isnan(own_sog_ms) ? NAN : convert_speed(own_sog_ms);
+        float own_sog = isnan(own_sog_ms) ? NAN : own_sog_ms * 1.94384f;  // m/s -> knots
         ais_display_update(screen_idx, (float)g_nav_latitude, (float)g_nav_longitude,
                            own_cog, own_sog, own_hdg_deg);
         return;

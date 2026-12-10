@@ -1,7 +1,14 @@
 #include "psram_alloc.h"
 #include "ais_display.h"
+#include "ais_targets.h"
+#include "ais_select.h"
+#include "display_refresh.h"
+#include "canvas_render.h"
+#include "LVGL_Driver.h"
+#include "signalk_config.h"
 #include "ui.h"
 #include "screen_config_c_api.h"
+#include "network_setup.h"
 #include "unit_convert.h"
 #include <Arduino.h>
 #include <math.h>
@@ -9,6 +16,7 @@
 #include <ArduinoJson.h>
 #include <freertos/semphr.h>
 #include <esp_heap_caps.h>
+#include <algorithm>
 
 // ─── PSRAM JSON allocator (matches signalk_config.cpp pattern) ───────────────
 struct PsramAllocatorAis {
@@ -23,40 +31,33 @@ struct PsramAllocatorAis {
 #define PLOT_RADIUS      210
 #define OWN_SHIP_SIZE     14
 #define TARGET_SIZE        8
-#define NM_TO_METRES   1852.0f
-#define DEG_TO_RAD     (M_PI / 180.0f)
-#define RAD_TO_DEG     (180.0f / M_PI)
-
-static const float range_nm[]  = { 0.1f, 0.5f, 1.0f, 2.0f, 5.0f, 10.0f, 20.0f };
-#define AIS_RANGE_MAX_IDX     6
-#define AIS_RANGE_DEFAULT_IDX 4   // 5 NM
-static const int   ring_count[] = {  5,    5,    5,    4,    5,    5,     4    };
-//  ring intervals:               0.02  0.1  0.2   0.5   1.0   2.0    5.0  NM
+#define SELECT_BOX        14   // half-size of the brackets around the selected vessel
+#define SELECT_ARM         6   // length of each bracket arm
+#define KN_PER_MS     1.94384f
+#define AIS_MAX_NAMES     10   // names shown on at most this many targets (nearest)
 
 // ─── AIS target data ─────────────────────────────────────────────────────────
-typedef struct {
-    float lat, lon;     // degrees
-    float cog;          // degrees true
-    float sog;          // knots
-    char  name[21];
-    char  mmsi[12];
-    bool  valid;
-    bool  has_pos;      // a position has arrived (NMEA 2000 can send the name first)
-    uint32_t seen_ms;   // millis() when last heard
-    char  id[64];       // Signal K context without "vessels.", or the NMEA 2000 MMSI
-} AisTarget;
+// Up to AIS_MAX_TARGETS vessels are tracked (ais_targets.h: motion
+// confirmation, lost after 6 min, removed after 10 min). The nearest
+// AIS_MAX_DRAWN of those inside the range are drawn.
+static ais::TargetStore g_ais_store(psram_array<ais::Target>(AIS_MAX_TARGETS), AIS_MAX_TARGETS);  // PSRAM, see psram_alloc.h
+static SemaphoreHandle_t g_ais_mutex = NULL;
 
-static AisTarget* g_ais_targets = psram_array<AisTarget>(AIS_MAX_TARGETS);  // PSRAM, see psram_alloc.h
-static int        g_ais_target_count = 0;
-static SemaphoreHandle_t g_ais_mutex = xSemaphoreCreateMutex();   // targets are written from another task
+// Snapshot taken under the mutex so the plot can be updated without holding it.
+typedef struct {
+    uint32_t mmsi;
+    float lat, lon, cog, sog;
+    float dist_m;
+    bool  lost;
+    ais::Motion motion;
+    char  name[21];
+} AisDrawTarget;
+static AisDrawTarget* g_ais_draw = psram_array<AisDrawTarget>(AIS_MAX_TARGETS);
 static unsigned long g_ais_last_fetch = 0;
 static int           g_ais_fail_count = 0;
 static bool          g_ais_self_key_failed = false;
 #define AIS_FETCH_INTERVAL_MS 5000
 #define AIS_FAIL_BACKOFF_MAX  60000   // back off to 1 min after repeated failures
-#define AIS_TARGET_EXPIRE_MS  600000UL  // drop a target not heard from for 10 minutes
-#define AIS_MAX_NAMES 10           // names shown on at most this many targets (nearest)
-static volatile uint32_t g_ais_gen = 0;  // bumped when target data changes
 
 // ─── LVGL objects per screen ─────────────────────────────────────────────────
 // The plot is built from LVGL objects, not a canvas, so a change only redraws
@@ -65,6 +66,7 @@ static volatile uint32_t g_ais_gen = 0;  // bumped when target data changes
 // the frame buffer are both in PSRAM, and the panel's DMA ran short.
 #define AIS_MAX_RINGS 5
 static lv_obj_t*   a_bg[NUM_SCREENS]        = {};
+static lv_obj_t*   a_touch[NUM_SCREENS]     = {};   // transparent layer: taps on vessels
 static lv_obj_t*   a_range_lbl[NUM_SCREENS] = {};
 static lv_obj_t*   a_sog_lbl[NUM_SCREENS]   = {};
 static lv_obj_t*   a_cog_lbl[NUM_SCREENS]   = {};
@@ -73,6 +75,7 @@ static lv_obj_t*   a_north[NUM_SCREENS]     = {};
 static lv_obj_t*   a_ring[NUM_SCREENS][AIS_MAX_RINGS] = {};
 static int         a_ring_range[NUM_SCREENS] = {-1,-1,-1,-1,-1};
 static lv_obj_t*   a_zoom_btn[NUM_SCREENS][2] = {};   // [0] = -, [1] = +
+static lv_obj_t*   a_bracket[NUM_SCREENS][4] = {};    // selection corners
 // Range changed on the display: saved when the AIS screen is left (saving to
 // internal flash briefly glitches the picture, so not while it's being watched),
 // or this long after the last press if the screen is never left
@@ -80,19 +83,62 @@ static lv_obj_t*   a_zoom_btn[NUM_SCREENS][2] = {};   // [0] = -, [1] = +
 static int           g_range_save_screen = -1;
 static unsigned long g_range_save_at = 0;
 static unsigned long g_range_retry_at = 0;   // after a save that has to be retried
-static lv_obj_t*  (*a_tgt_line)[AIS_MAX_TARGETS] = psram_array<lv_obj_t*[AIS_MAX_TARGETS]>(NUM_SCREENS);
-static lv_obj_t*  (*a_tgt_name)[AIS_MAX_TARGETS] = psram_array<lv_obj_t*[AIS_MAX_TARGETS]>(NUM_SCREENS);
+static lv_obj_t*  (*a_tgt_line)[AIS_MAX_DRAWN] = psram_array<lv_obj_t*[AIS_MAX_DRAWN]>(NUM_SCREENS);
+static lv_obj_t*  (*a_tgt_name)[AIS_MAX_DRAWN] = psram_array<lv_obj_t*[AIS_MAX_DRAWN]>(NUM_SCREENS);
+static uint16_t   (*a_tgt_col)[AIS_MAX_DRAWN]  = psram_array<uint16_t[AIS_MAX_DRAWN]>(NUM_SCREENS);
 // Triangle points for each target's line object (LVGL keeps the pointer)
-static lv_point_t (*a_tgt_pts)[AIS_MAX_TARGETS][4] = psram_array<lv_point_t[AIS_MAX_TARGETS][4]>(NUM_SCREENS);
+static lv_point_t (*a_tgt_pts)[AIS_MAX_DRAWN][4] = psram_array<lv_point_t[AIS_MAX_DRAWN][4]>(NUM_SCREENS);
 
 // ─── Redraw state (module scope so create() can force a redraw) ──────────────
 static unsigned long a_last_redraw[NUM_SCREENS] = {};
-static uint32_t      a_prev_gen[NUM_SCREENS]    = {};
+static display_refresh::Gate a_visual_gate[NUM_SCREENS];
+static display_refresh::OwnVelocity a_card_vel[NUM_SCREENS] = {};  // last shown in the card
+static uint32_t      a_prev_revision[NUM_SCREENS]  = {};
+static int           a_prev_lost_count[NUM_SCREENS] = {};
 static float         a_prev_cog[NUM_SCREENS]    = {NAN,NAN,NAN,NAN,NAN};
 static float         a_prev_sog[NUM_SCREENS]    = {NAN,NAN,NAN,NAN,NAN};
 static float         a_prev_hdg[NUM_SCREENS]    = {NAN,NAN,NAN,NAN,NAN};
 static float         a_prev_lat[NUM_SCREENS]    = {NAN,NAN,NAN,NAN,NAN};
 static float         a_prev_lon[NUM_SCREENS]    = {NAN,NAN,NAN,NAN,NAN};
+
+// ─── Vessel info box ──────────────────────────────────────────────────────────
+// Minimised to an "i" button by default. Open, it highlights one vessel, shows
+// its data and adds arrows to step through the vessels nearest first.
+struct AisInfo {
+    bool     open;
+    uint32_t mmsi;          // selected vessel, 0 = pick a default
+    float    last_range_m;  // where it was last seen, to pick a replacement
+};
+static AisInfo   a_info[NUM_SCREENS]     = {};
+static bool      a_ui_dirty[NUM_SCREENS] = {};
+static ais_select::Plotted* a_plotted[NUM_SCREENS] = {};  // drawn vessels, nearest first
+static size_t    a_plotted_count[NUM_SCREENS] = {};
+static lv_point_t a_press_pt[NUM_SCREENS] = {};
+static lv_obj_t* a_swipe[NUM_SCREENS]    = {};  // the screen's swipe overlay
+static lv_obj_t* a_info_btn[NUM_SCREENS] = {};
+static lv_obj_t* a_card[NUM_SCREENS]     = {};
+static lv_obj_t* a_prev_btn[NUM_SCREENS] = {};
+static lv_obj_t* a_next_btn[NUM_SCREENS] = {};
+static lv_obj_t* a_card_title[NUM_SCREENS]  = {};
+static lv_obj_t* a_card_val[NUM_SCREENS][6] = {};
+static lv_obj_t* a_card_status[NUM_SCREENS] = {};
+static lv_obj_t* a_card_count[NUM_SCREENS]  = {};
+
+enum AisTouch { TOUCH_NONE, TOUCH_RADAR, TOUCH_INFO, TOUCH_CLOSE, TOUCH_PREV, TOUCH_NEXT };
+static const int AIS_BUTTON_SIZE = 44;
+static const int TAP_SLOP_PX = 15;  // more movement than this is a swipe, not a tap
+static const uint32_t TAP_BOUNCE_MS = 200;  // re-press sooner than this is contact bounce
+static const int TAP_HIT_PX  = 24;  // how close a tap must be to a vessel
+
+static lv_color_t col_stationary() { return lv_color_make(0, 180, 255); }
+static lv_color_t col_moving()     { return lv_color_make(60, 220, 90); }
+static lv_color_t col_lost()       { return lv_color_make(255, 140, 0); }
+static lv_color_t col_highlight()  { return lv_color_make(255, 230, 60); }
+static lv_color_t motion_color(ais::Motion motion) {
+    if (motion == ais::Motion::Moving) return col_moving();
+    if (motion == ais::Motion::Stationary) return col_stationary();
+    return lv_color_make(160, 160, 160);
+}
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 static lv_obj_t* screen_obj(int n) {
@@ -131,93 +177,20 @@ static float bearing_deg(float lat1, float lon1, float lat2, float lon2) {
     return brg;
 }
 
-// ─── Target list ─────────────────────────────────────────────────────────────
-// Up to AIS_MAX_TARGETS targets. When the list is full, a new target takes the
-// slot of one not heard from for AIS_TARGET_EXPIRE_MS, or else of the farthest
-// one if the new target is nearer, so the plot keeps the nearest vessels.
-// Names go in a separate cache: they arrive rarely (on NMEA 2000, separately
-// from positions), so a target that only gets a slot later still has its name.
-extern volatile float g_nav_latitude;
-extern volatile float g_nav_longitude;
-
-typedef struct { char id[64]; char name[21]; char mmsi[12]; } AisName;
-#define AIS_NAME_CACHE 256
-static AisName* g_ais_names = psram_array<AisName>(AIS_NAME_CACHE);   // ~25 KB PSRAM
-static int      g_ais_name_next = 0;
-
-static AisName* name_cache_find(const char* id) {
-    for (int i = 0; i < AIS_NAME_CACHE; i++)
-        if (g_ais_names[i].id[0] && strcmp(g_ais_names[i].id, id) == 0) return &g_ais_names[i];
-    return NULL;
-}
-
-static void name_cache_put(const char* id, const char* name, const char* mmsi) {
-    AisName* e = name_cache_find(id);
-    if (!e) {
-        e = &g_ais_names[g_ais_name_next];
-        g_ais_name_next = (g_ais_name_next + 1) % AIS_NAME_CACHE;
-        memset(e, 0, sizeof(*e));
-        strncpy(e->id, id, sizeof(e->id) - 1);
-    }
-    if (name && name[0]) strncpy(e->name, name, sizeof(e->name) - 1);
-    if (mmsi && mmsi[0]) strncpy(e->mmsi, mmsi, sizeof(e->mmsi) - 1);
-}
-
-// Index of the target with this id, or -1. Call with g_ais_mutex held.
-static int ais_find(const char* id) {
-    for (int i = 0; i < g_ais_target_count; i++)
-        if (g_ais_targets[i].valid && strcmp(g_ais_targets[i].id, id) == 0) return i;
-    return -1;
-}
-
-// Slot for a new target at lat/lon (see above), or -1 to leave it out.
-static int ais_alloc_slot(float lat, float lon) {
-    if (g_ais_target_count < AIS_MAX_TARGETS) return g_ais_target_count++;
-    uint32_t now = millis();
-    for (int i = 0; i < g_ais_target_count; i++)
-        if (now - g_ais_targets[i].seen_ms > AIS_TARGET_EXPIRE_MS) return i;
-    if (isnan(lat) || isnan(lon)) return -1;
-    float olat = g_nav_latitude, olon = g_nav_longitude;
-    if (isnan(olat) || isnan(olon)) {           // own position unknown: replace the oldest
-        int old = 0;
-        for (int i = 1; i < g_ais_target_count; i++)
-            if ((int32_t)(g_ais_targets[i].seen_ms - g_ais_targets[old].seen_ms) < 0) old = i;
-        return old;
-    }
-    int far = -1;
-    float far_d = -1.0f;
-    for (int i = 0; i < g_ais_target_count; i++) {
-        const AisTarget& t = g_ais_targets[i];
-        float d = t.has_pos ? haversine_m(olat, olon, t.lat, t.lon) : INFINITY;
-        if (d > far_d) { far_d = d; far = i; }
-    }
-    if (far >= 0 && haversine_m(olat, olon, lat, lon) < far_d) return far;
-    return -1;
-}
-
-// Add a new target (with any name already heard). Call with g_ais_mutex held.
-static int ais_add(const char* id, float lat, float lon) {
-    int idx = ais_alloc_slot(lat, lon);
-    if (idx < 0) return -1;
-    AisTarget& t = g_ais_targets[idx];
-    memset(&t, 0, sizeof(t));
-    strncpy(t.id, id, sizeof(t.id) - 1);
-    t.valid = true;
-    t.seen_ms = millis();
-    const AisName* nm = name_cache_find(id);
-    if (nm) {
-        strncpy(t.name, nm->name, sizeof(t.name) - 1);
-        strncpy(t.mmsi, nm->mmsi, sizeof(t.mmsi) - 1);
-    }
-    g_ais_gen++;
-    return idx;
-}
-
 // Static shapes (LVGL keeps pointers to these; same for every screen)
 static lv_point_t xhair_v_pts[2] = {{0, 0}, {0, 2 * PLOT_RADIUS}};
 static lv_point_t xhair_h_pts[2] = {{0, 0}, {2 * PLOT_RADIUS, 0}};
 // Own ship: a diamond 16 wide and 2*OWN_SHIP_SIZE tall, pointing up
 static lv_point_t own_pts[5] = {{8, 0}, {16, OWN_SHIP_SIZE}, {8, 2 * OWN_SHIP_SIZE}, {0, OWN_SHIP_SIZE}, {8, 0}};
+// Selection corners: top-left, top-right, bottom-left, bottom-right
+static const int8_t bracket_sx[4] = {-1, 1, -1, 1};
+static const int8_t bracket_sy[4] = {-1, -1, 1, 1};
+static lv_point_t bracket_pts[4][3] = {
+    {{0, SELECT_ARM}, {0, 0}, {SELECT_ARM, 0}},
+    {{0, 0}, {SELECT_ARM, 0}, {SELECT_ARM, SELECT_ARM}},
+    {{0, 0}, {0, SELECT_ARM}, {SELECT_ARM, SELECT_ARM}},
+    {{0, SELECT_ARM}, {SELECT_ARM, SELECT_ARM}, {SELECT_ARM, 0}},
+};
 
 static lv_obj_t* make_line(lv_obj_t* parent, lv_color_t col, int width) {
     lv_obj_t* l = lv_line_create(parent);
@@ -236,16 +209,12 @@ static void set_shown(lv_obj_t* o, bool shown) {
     else       lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
 }
 
-static void set_text_if_changed(lv_obj_t* lbl, const char* txt) {
-    if (lbl && strcmp(lv_label_get_text(lbl), txt) != 0) lv_label_set_text(lbl, txt);
-}
-
 // Range rings (rebuilt only when the range changes)
-static void build_rings(int n, int range_idx) {
+static void build_rings(int n, uint8_t range_id) {
     for (int r = 0; r < AIS_MAX_RINGS; r++) {
         if (a_ring[n][r]) { lv_obj_del(a_ring[n][r]); a_ring[n][r] = NULL; }
     }
-    int n_rings = ring_count[range_idx];
+    int n_rings = ais_range_preset(range_id)->ring_count;
     if (n_rings > AIS_MAX_RINGS) n_rings = AIS_MAX_RINGS;
     lv_color_t ring_col = lv_color_make(40, 80, 40);
     for (int r = 1; r <= n_rings; r++) {
@@ -262,12 +231,23 @@ static void build_rings(int n, int range_idx) {
         lv_obj_move_background(c);   // under the targets
         a_ring[n][r - 1] = c;
     }
-    a_ring_range[n] = range_idx;
+    a_ring_range[n] = range_id;
 }
 
 // ─── Range buttons ───────────────────────────────────────────────────────────
 extern bool save_screen_config_now(int s);
 extern void tap_reset_ignore_press();
+
+// Dim a button at the end of the range list
+static void ais_zoom_update(int n) {
+    uint8_t range = screen_configs[n].graph_time_range;
+    for (int plus = 0; plus < 2; ++plus) {
+        lv_obj_t* b = a_zoom_btn[n][plus];
+        if (!b) continue;
+        if (ais_range_step(range, plus) != range) lv_obj_clear_state(b, LV_STATE_DISABLED);
+        else lv_obj_add_state(b, LV_STATE_DISABLED);
+    }
+}
 
 // + zooms in (smaller range), - zooms out (bigger range)
 static void zoom_btn_cb(lv_event_t* e) {
@@ -275,24 +255,25 @@ static void zoom_btn_cb(lv_event_t* e) {
     if (code == LV_EVENT_PRESSED) { tap_reset_ignore_press(); return; }   // not a brightness tap
     if (code != LV_EVENT_CLICKED) return;
     int v = (int)(intptr_t)lv_event_get_user_data(e);
-    int n = v / 2, dir = (v % 2) ? -1 : 1;
+    int n = v / 2, plus = v % 2;
     if (n < 0 || n >= NUM_SCREENS) return;
-    int idx = screen_configs[n].graph_time_range;
-    if (idx > AIS_RANGE_MAX_IDX) idx = AIS_RANGE_DEFAULT_IDX;
-    int nidx = idx + dir;
-    if (nidx < 0 || nidx > AIS_RANGE_MAX_IDX) return;
-    screen_configs[n].graph_time_range = (uint8_t)nidx;
+    uint8_t idx = screen_configs[n].graph_time_range;
+    uint8_t nidx = ais_range_step(idx, plus);
+    if (nidx == idx) return;
+    screen_configs[n].graph_time_range = nidx;
+    ais_zoom_update(n);
     a_last_redraw[n] = 0;   // update the plot on the next pass
     g_range_save_screen = n;
     g_range_save_at = millis() + AIS_RANGE_SAVE_LATEST_MS;
     g_range_retry_at = 0;
-    Serial.printf("[AIS] range -> %g NM (screen %d)\n", range_nm[nidx], n + 1);
+    Serial.printf("[AIS] range -> %s (screen %d)\n", ais_range_preset(nidx)->label, n + 1);
 }
 
 static lv_obj_t* make_zoom_btn(int n, int plus) {
     lv_obj_t* b = lv_btn_create(a_bg[n]);
     lv_obj_set_size(b, 56, 56);
-    lv_obj_align(b, LV_ALIGN_BOTTOM_RIGHT, -8, plus ? -72 : -8);
+    // Top right: the bottom right corner has the vessel info box
+    lv_obj_align(b, LV_ALIGN_TOP_RIGHT, -8, plus ? 8 : 72);
     lv_obj_set_style_radius(b, 10, 0);
     lv_obj_set_style_bg_color(b, lv_color_make(0, 40, 20), 0);
     lv_obj_set_style_bg_opa(b, LV_OPA_70, 0);
@@ -300,6 +281,7 @@ static lv_obj_t* make_zoom_btn(int n, int plus) {
     lv_obj_set_style_border_color(b, lv_color_make(100, 200, 100), 0);
     lv_obj_set_style_border_width(b, 2, 0);
     lv_obj_set_style_shadow_width(b, 0, 0);
+    lv_obj_set_style_opa(b, LV_OPA_40, LV_STATE_DISABLED);
     lv_obj_clear_flag(b, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_t* l = lv_label_create(b);
     lv_label_set_text(l, plus ? "+" : "-");
@@ -322,12 +304,220 @@ void ais_display_poll() {
     else g_range_retry_at = millis() + 5000;   // try again shortly
 }
 
+// ─── Info box ─────────────────────────────────────────────────────────────────
+static void ais_info_show(int n) {
+    bool open = a_info[n].open;
+    set_shown(a_info_btn[n], !open);
+    set_shown(a_card[n], open);
+    bool arrows = open && a_plotted_count[n] > 1;
+    set_shown(a_prev_btn[n], arrows);
+    set_shown(a_next_btn[n], arrows);
+}
+
+static void ais_tap(int n, int role, lv_point_t p) {
+    AisInfo& s = a_info[n];
+    const ais_select::Plotted* list = a_plotted[n];
+    size_t count = list ? a_plotted_count[n] : 0;
+    switch (role) {
+        case TOUCH_INFO:
+            s.open = true;
+            s.mmsi = 0;
+            break;
+        case TOUCH_CLOSE:
+            s.open = false;
+            break;
+        case TOUCH_PREV:
+        case TOUCH_NEXT: {
+            int i = ais_select::step(ais_select::find(list, count, s.mmsi), count,
+                                     role == TOUCH_PREV ? -1 : 1);
+            if (i < 0) return;
+            s.mmsi = list[i].mmsi;
+            s.last_range_m = list[i].range_m;
+            break;
+        }
+        case TOUCH_RADAR: {
+            int i = ais_select::hit_test(list, count, p.x, p.y, TAP_HIT_PX);
+            if (i < 0) return;
+            s.open = true;
+            s.mmsi = list[i].mmsi;
+            s.last_range_m = list[i].range_m;
+            break;
+        }
+        default:
+            return;
+    }
+    ais_info_show(n);
+    a_ui_dirty[n] = true;
+}
+
+// Touch objects on the radar sit above the screen's swipe overlay, so they pass
+// presses and releases on to it; a release that barely moved is a tap.
+static void ais_touch_cb(lv_event_t* e) {
+    lv_event_code_t code = lv_event_get_code(e);
+    if (code != LV_EVENT_PRESSED && code != LV_EVENT_RELEASED) return;
+    intptr_t ud = (intptr_t)lv_event_get_user_data(e);
+    int n = (int)(ud >> 8), role = (int)(ud & 0xFF);
+    if (n < 0 || n >= NUM_SCREENS) return;
+    lv_point_t p = {0, 0};
+    lv_indev_t* indev = lv_indev_get_act();
+    if (indev) lv_indev_get_point(indev, &p);
+    // A press that follows the last release almost immediately is contact
+    // bounce, not a new tap, so it can't step through several vessels.
+    static uint32_t last_release_ms[NUM_SCREENS] = {0};
+    static bool press_ok[NUM_SCREENS] = {false};
+    uint32_t now = millis();
+    if (code == LV_EVENT_PRESSED) {
+        if (role != TOUCH_RADAR) tap_reset_ignore_press();   // a button, not a brightness tap
+        a_press_pt[n] = p;
+        press_ok[n] = (now - last_release_ms[n]) >= TAP_BOUNCE_MS;
+    } else {
+        last_release_ms[n] = now;
+        if (press_ok[n] && abs(p.x - a_press_pt[n].x) <= TAP_SLOP_PX
+            && abs(p.y - a_press_pt[n].y) <= TAP_SLOP_PX) {
+            ais_tap(n, role, p);
+        }
+    }
+    if (a_swipe[n]) lv_event_send(a_swipe[n], code, lv_event_get_param(e));
+}
+
+static void ais_touchable(lv_obj_t* obj, int n, int role) {
+    lv_obj_add_flag(obj, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_PRESS_LOCK);
+    lv_obj_clear_flag(obj, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICK_FOCUSABLE);
+    lv_obj_add_event_cb(obj, ais_touch_cb, LV_EVENT_ALL, (void*)(intptr_t)((n << 8) | role));
+}
+
+static lv_obj_t* ais_round_btn(lv_obj_t* parent, int n, int role, int x, int y, int size,
+                               const char* text, const lv_font_t* font) {
+    lv_obj_t* btn = lv_obj_create(parent);
+    lv_obj_remove_style_all(btn);
+    lv_obj_set_size(btn, size, size);
+    lv_obj_set_pos(btn, x, y);
+    lv_obj_set_style_radius(btn, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(btn, lv_color_make(20, 40, 60), 0);
+    lv_obj_set_style_bg_opa(btn, LV_OPA_90, 0);
+    lv_obj_set_style_border_color(btn, lv_color_make(70, 110, 150), 0);
+    lv_obj_set_style_border_width(btn, 2, 0);
+    lv_obj_set_ext_click_area(btn, 8);
+    ais_touchable(btn, n, role);
+    lv_obj_t* lbl = lv_label_create(btn);
+    lv_label_set_text(lbl, text);
+    lv_obj_set_style_text_font(lbl, font, 0);
+    lv_obj_set_style_text_color(lbl, lv_color_make(220, 235, 250), 0);
+    lv_obj_center(lbl);
+    return btn;
+}
+
+static void ais_info_create(int n) {
+    const lv_color_t key_col = lv_color_make(140, 170, 200);
+
+    a_info_btn[n] = ais_round_btn(a_bg[n], n, TOUCH_INFO, 480 - 52, 480 - 52, AIS_BUTTON_SIZE, "i", &inter_24);
+    a_prev_btn[n] = ais_round_btn(a_bg[n], n, TOUCH_PREV, 6, 220, 40, LV_SYMBOL_LEFT, LV_FONT_DEFAULT);
+    a_next_btn[n] = ais_round_btn(a_bg[n], n, TOUCH_NEXT, 434, 220, 40, LV_SYMBOL_RIGHT, LV_FONT_DEFAULT);
+
+    lv_obj_t* card = a_card[n] = lv_obj_create(a_bg[n]);
+    lv_obj_remove_style_all(card);
+    lv_obj_set_size(card, 232, 154);
+    lv_obj_set_pos(card, 240, 318);
+    lv_obj_set_style_radius(card, 10, 0);
+    lv_obj_set_style_bg_color(card, lv_color_make(8, 24, 44), 0);
+    lv_obj_set_style_bg_opa(card, LV_OPA_90, 0);
+    lv_obj_set_style_border_color(card, lv_color_make(50, 90, 130), 0);
+    lv_obj_set_style_border_width(card, 1, 0);
+    ais_touchable(card, n, TOUCH_NONE);  // so taps on the card don't select vessels behind it
+
+    auto label = [&](int x, int y, const lv_font_t* font, lv_color_t col, const char* txt) {
+        lv_obj_t* l = lv_label_create(card);
+        lv_obj_set_style_text_font(l, font, 0);
+        lv_obj_set_style_text_color(l, col, 0);
+        lv_label_set_text(l, txt);
+        lv_obj_set_pos(l, x, y);
+        return l;
+    };
+    a_card_title[n] = label(12, 18, &inter_16, col_highlight(), "");
+    lv_label_set_long_mode(a_card_title[n], LV_LABEL_LONG_DOT);
+    lv_obj_set_width(a_card_title[n], 156);
+
+    ais_round_btn(card, n, TOUCH_CLOSE, 180, 6, AIS_BUTTON_SIZE, "x", &inter_24);
+
+    static const char* const keys[6] = {"RANGE", "SOG", "CPA", "BEARING", "COG", "TCPA"};
+    for (int i = 0; i < 6; ++i) {
+        int x = 12 + (i % 3) * 74, y = 56 + (i / 3) * 38;
+        label(x, y, LV_FONT_DEFAULT, key_col, keys[i]);
+        a_card_val[n][i] = label(x, y + 14, &inter_16, lv_color_white(), "--");
+    }
+    a_card_status[n] = label(12, 134, LV_FONT_DEFAULT, col_stationary(), "");
+    a_card_count[n] = label(0, 0, LV_FONT_DEFAULT, lv_color_make(200, 200, 200), "");
+    lv_obj_align(a_card_count[n], LV_ALIGN_BOTTOM_RIGHT, -12, -8);
+
+    ais_info_show(n);
+}
+
+static void fmt_range(char* buf, size_t len, float metres) {
+    float nm = metres / AIS_NM_TO_METRES;
+    if (nm >= 10.0f)     snprintf(buf, len, "%.1f NM", nm);
+    else if (nm >= 0.1f) snprintf(buf, len, "%.2f NM", nm);
+    else                 snprintf(buf, len, "%.0f m", metres);
+}
+
+static void fmt_minutes(char* buf, size_t len, float minutes) {
+    int s = (int)lroundf(minutes * 60.0f);
+    if (s < 3600) snprintf(buf, len, "%d:%02d", s / 60, s % 60);
+    else          snprintf(buf, len, "%dh%02d", s / 3600, (s / 60) % 60);
+}
+
+static void fmt_speed(char* buf, size_t len, float kn) {
+    if (!isfinite(kn)) snprintf(buf, len, "--");
+    else snprintf(buf, len, "%.1f %s", convert_speed(kn / KN_PER_MS), speed_unit_label());
+}
+
+// Fill the card for the selected vessel (sel indexes g_ais_draw, -1 = none).
+static void ais_card_update(int n, int sel, int rank, int count, float own_lat, float own_lon,
+                            float own_cog, float own_sog) {
+    if (!a_card[n]) return;
+    char v[6][16];
+    for (auto& s : v) strcpy(s, "--");
+    char count_txt[16] = "";
+    const char* title = isnan(own_lat) || isnan(own_lon) ? "No own position" : "No AIS targets";
+    const char* status = "";
+    lv_color_t status_col = col_stationary();
+    if (sel >= 0) {
+        const AisDrawTarget& t = g_ais_draw[sel];
+        title = t.name[0] ? t.name : "Unnamed vessel";
+        float dist_m = t.dist_m;
+        float brg = bearing_deg(own_lat, own_lon, t.lat, t.lon);
+        fmt_range(v[0], sizeof(v[0]), dist_m);
+        fmt_speed(v[1], sizeof(v[1]), t.sog);
+        snprintf(v[3], sizeof(v[3]), "%03.0f\xc2\xb0", brg);
+        if (isfinite(t.cog)) snprintf(v[4], sizeof(v[4]), "%03.0f\xc2\xb0", t.cog);
+        float d_nm = dist_m / AIS_NM_TO_METRES;
+        ais_select::Cpa c = ais_select::cpa_tcpa(d_nm * sinf(brg * DEG_TO_RAD),
+                                                 d_nm * cosf(brg * DEG_TO_RAD),
+                                                 own_cog, own_sog, t.cog, t.sog);
+        if (c.valid) fmt_range(v[2], sizeof(v[2]), c.cpa_nm * AIS_NM_TO_METRES);
+        if (c.valid && c.closing) fmt_minutes(v[5], sizeof(v[5]), c.tcpa_min);
+        status = t.lost ? "LOST" : ais::motion_label(t.motion);
+        status_col = t.lost ? col_lost() : motion_color(t.motion);
+        snprintf(count_txt, sizeof(count_txt), "%d/%d", rank, count);
+    }
+    canvas_label_if_changed(a_card_title[n], title);
+    for (int i = 0; i < 6; ++i) canvas_label_if_changed(a_card_val[n][i], v[i]);
+    canvas_label_if_changed(a_card_status[n], status);
+    if (lv_obj_get_style_text_color(a_card_status[n], 0).full != status_col.full)
+        lv_obj_set_style_text_color(a_card_status[n], status_col, 0);
+    canvas_label_if_changed(a_card_count[n], count_txt);
+}
+
 // ─── Public: Create ──────────────────────────────────────────────────────────
 void ais_display_create(int n) {
     if (n < 0 || n >= NUM_SCREENS) return;
     ais_display_destroy(n);
 
     if (!g_ais_mutex) g_ais_mutex = xSemaphoreCreateMutex();
+    if (!g_ais_mutex || !g_ais_store.capacity() || !g_ais_draw || !a_tgt_line || !a_tgt_name
+        || !a_tgt_col || !a_tgt_pts) {
+        Serial.println("[AIS] target store, snapshot or mutex allocation failed");
+        return;
+    }
 
     lv_obj_t* scr = screen_obj(n);
     if (!scr) return;
@@ -370,6 +560,14 @@ void ais_display_create(int n) {
     lv_obj_clear_flag(a_bg[n], LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_flag(a_bg[n], LV_OBJ_FLAG_FLOATING);  // Ignore parent layout
 
+    // Transparent layer for tapping a vessel to select it. Nothing on the plot
+    // is clickable, so the buttons and card made later sit above it.
+    a_touch[n] = lv_obj_create(a_bg[n]);
+    lv_obj_remove_style_all(a_touch[n]);
+    lv_obj_set_size(a_touch[n], 480, 480);
+    lv_obj_set_pos(a_touch[n], 0, 0);
+    ais_touchable(a_touch[n], n, TOUCH_RADAR);
+
     // Cross hairs through the centre
     lv_color_t xhair_col = lv_color_make(30, 60, 30);
     lv_obj_t* xv = make_line(a_bg[n], xhair_col, 1);
@@ -393,10 +591,11 @@ void ais_display_create(int n) {
     lv_obj_set_pos(a_north[n], 0, -(PLOT_RADIUS + 12));
 
     // Target triangles and names, hidden until used
-    lv_color_t tgt_col  = lv_color_make(0, 180, 255);
+    lv_color_t tgt_col  = motion_color(ais::Motion::Unconfirmed);
     lv_color_t name_col = lv_color_make(0, 150, 220);
-    for (int t = 0; t < AIS_MAX_TARGETS; t++) {
+    for (int t = 0; t < AIS_MAX_DRAWN; t++) {
         a_tgt_line[n][t] = make_line(a_bg[n], tgt_col, 2);
+        a_tgt_col[n][t] = tgt_col.full;
         lv_obj_add_flag(a_tgt_line[n][t], LV_OBJ_FLAG_HIDDEN);
         memset(a_tgt_pts[n][t], 0, sizeof(a_tgt_pts[n][t]));
         lv_obj_t* nm = lv_label_create(a_bg[n]);
@@ -406,6 +605,13 @@ void ais_display_create(int n) {
         lv_obj_set_align(nm, LV_ALIGN_TOP_MID);
         lv_obj_add_flag(nm, LV_OBJ_FLAG_HIDDEN);
         a_tgt_name[n][t] = nm;
+    }
+
+    // Yellow corner brackets round the selected vessel
+    for (int c = 0; c < 4; ++c) {
+        a_bracket[n][c] = make_line(a_bg[n], col_highlight(), 2);
+        lv_line_set_points(a_bracket[n][c], bracket_pts[c], 3);
+        lv_obj_add_flag(a_bracket[n][c], LV_OBJ_FLAG_HIDDEN);
     }
 
     // Info labels — using inter_16 (project's custom font)
@@ -421,18 +627,40 @@ void ais_display_create(int n) {
     lv_color_t green = lv_color_make(100, 200, 100);
     lv_color_t grey  = lv_color_make(200, 200, 200);
     make_label(a_range_lbl[n], "",        green, LV_ALIGN_TOP_LEFT,     8,   8);
-    make_label(a_tgt_lbl[n],   "TGT: 0", green, LV_ALIGN_TOP_RIGHT,   -8,  8);
+    make_label(a_tgt_lbl[n],   "TGT: 0", green, LV_ALIGN_TOP_RIGHT,  -72,  8);
     make_label(a_cog_lbl[n],   "COG ---", grey,  LV_ALIGN_BOTTOM_LEFT,  8, -28);
     make_label(a_sog_lbl[n],   "SOG ---", grey,  LV_ALIGN_BOTTOM_LEFT,  8,  -8);
 
-    // Range buttons, bottom right
+    // Range buttons, top right
     a_zoom_btn[n][0] = make_zoom_btn(n, 0);
     a_zoom_btn[n][1] = make_zoom_btn(n, 1);
+    ais_zoom_update(n);
+
+    // The screen's swipe overlay: a full-screen clickable plain object made by
+    // ui_ScreenN.c. Our touch objects forward to it so swipes still work.
+    a_swipe[n] = NULL;
+    // Sizes are only resolved on the next layout pass; without this the
+    // overlay can still read as 0x0 here and swipes stop working on AIS.
+    lv_obj_update_layout(scr);
+    for (uint32_t i = 0; i < lv_obj_get_child_cnt(scr); ++i) {
+        lv_obj_t* c = lv_obj_get_child(scr, i);
+        if (c != a_bg[n] && lv_obj_check_type(c, &lv_obj_class)
+            && lv_obj_has_flag(c, LV_OBJ_FLAG_CLICKABLE)
+            && lv_obj_get_width(c) >= 480 && lv_obj_get_height(c) >= 480) {
+            a_swipe[n] = c;
+            break;
+        }
+    }
+    if (!a_swipe[n]) Serial.println("[AIS] swipe overlay not found");
+    a_plotted[n] = psram_array<ais_select::Plotted>(AIS_MAX_DRAWN);
+    a_plotted_count[n] = 0;
+    ais_info_create(n);
 
     // Force a full update on the next update call (after a destroy+create,
     // e.g. when the screen's settings are saved).
     a_ring_range[n] = -1;
     a_last_redraw[n] = 0;
+    a_visual_gate[n] = {};
     a_prev_cog[n] = a_prev_sog[n] = a_prev_hdg[n] = NAN;
     a_prev_lat[n] = a_prev_lon[n] = NAN;
 
@@ -445,39 +673,81 @@ void ais_display_update(int n, float own_lat, float own_lon,
     if (n < 0 || n >= NUM_SCREENS) return;
     if (!a_bg[n]) return;
 
+    uint32_t now = millis();
+    if (!a_visual_gate[n].due(now)) return;
+    a_visual_gate[n].commit(now);
+
     // Range from config (repurpose graph_time_range field)
-    uint8_t range_idx = screen_configs[n].graph_time_range;
-    if (range_idx > AIS_RANGE_MAX_IDX) range_idx = AIS_RANGE_DEFAULT_IDX;
-    float range = range_nm[range_idx];
-    float range_m = range * NM_TO_METRES;
+    uint8_t range_id = screen_configs[n].graph_time_range;
+    const AisRangePreset* range = ais_range_preset(range_id);
+    float range_m = range->nautical_miles * AIS_NM_TO_METRES;
 
     // Only update when something on the plot changed: target data, own
     // course/speed, or own position by more than about a pixel. At most once
-    // a second, plus every 30 s so expired targets drop off.
-    unsigned long now = millis();
-    uint32_t gen = g_ais_gen;
+    // a second, plus every 30 s. Taps on the display update straight away.
     bool own_moved = (isnan(own_lat) != isnan(a_prev_lat[n]))
                   || (!isnan(own_lat) && !isnan(own_lon) && !isnan(a_prev_lon[n]) &&
                       haversine_m(own_lat, own_lon, a_prev_lat[n], a_prev_lon[n]) > range_m / PLOT_RADIUS);
-    bool data_changed = (gen != a_prev_gen[n]) || own_moved
-                     || (isnan(own_cog) != isnan(a_prev_cog[n]))
-                     || (!isnan(own_cog) && fabsf(own_cog - a_prev_cog[n]) > 0.5f)
-                     || (isnan(own_hdg) != isnan(a_prev_hdg[n]))
-                     || (!isnan(own_hdg) && fabsf(own_hdg - a_prev_hdg[n]) > 0.5f)
+    bool own_changed = own_moved
+                     || display_refresh::angle_changed(own_cog, a_prev_cog[n])
+                     || display_refresh::angle_changed(own_hdg, a_prev_hdg[n])
                      || (isnan(own_sog) != isnan(a_prev_sog[n]))
                      || (!isnan(own_sog) && fabsf(own_sog - a_prev_sog[n]) > 0.05f);
-    unsigned long since = now - a_last_redraw[n];
-    bool due = (a_last_redraw[n] == 0) || since >= 30000;
-    if (!due && !(data_changed && since >= 1000)) return;
-    a_last_redraw[n] = now;
-    a_prev_gen[n]  = gen;
-    a_prev_cog[n]  = own_cog;
-    a_prev_sog[n]  = own_sog;
-    a_prev_hdg[n]  = own_hdg;
-    a_prev_lat[n]  = own_lat;
-    a_prev_lon[n]  = own_lon;
+    // CPA/TCPA depend on own COG/SOG; refresh the card when they change
+    display_refresh::OwnVelocity vel = {own_cog, own_sog};
+    bool card_stale = a_info[n].open && vel.differs(a_card_vel[n]);
 
-    if (range_idx != a_ring_range[n]) build_rings(n, range_idx);
+    // Snapshot targets. If the lock is busy, keep the current plot and try
+    // again on the next call.
+    if (!g_ais_mutex || !xSemaphoreTake(g_ais_mutex, pdMS_TO_TICKS(20))) return;
+    now = millis();
+    g_ais_store.prune(now);
+    int lost_count = 0;
+    for (size_t t = 0; t < g_ais_store.capacity(); ++t) {
+        const ais::Target& target = g_ais_store.at(t);
+        if (target.has_position && g_ais_store.state(target, now) == ais::State::Lost)
+            ++lost_count;
+    }
+    bool targets_changed = g_ais_store.revision() != a_prev_revision[n]
+                        || lost_count != a_prev_lost_count[n];
+    unsigned long since = now - a_last_redraw[n];
+    bool force = a_last_redraw[n] == 0 || a_ui_dirty[n];
+    bool due = force || since >= 30000
+            || ((targets_changed || own_changed || card_stale) && since >= 1000);
+    if (!due) {
+        xSemaphoreGive(g_ais_mutex);
+        return;
+    }
+    uint32_t revision = g_ais_store.revision();
+    int draw_count = 0;
+    for (size_t t = 0; t < g_ais_store.capacity() && g_ais_draw; t++) {
+        const ais::Target& tgt = g_ais_store.at(t);
+        ais::State st = g_ais_store.state(tgt, now);
+        if (st == ais::State::Expired || !tgt.has_position) continue;
+        AisDrawTarget& d = g_ais_draw[draw_count++];
+        d.mmsi = tgt.mmsi;
+        d.lat = tgt.lat;
+        d.lon = tgt.lon;
+        d.cog = tgt.cog;
+        d.sog = tgt.sog;
+        d.motion = tgt.motion;
+        d.lost = st == ais::State::Lost;
+        memcpy(d.name, tgt.name, sizeof(d.name));
+    }
+    xSemaphoreGive(g_ais_mutex);
+
+    a_last_redraw[n] = now ? now : 1;
+    a_prev_revision[n]   = revision;
+    a_prev_lost_count[n] = lost_count;
+    a_ui_dirty[n] = false;
+    a_prev_cog[n] = own_cog;
+    a_prev_sog[n] = own_sog;
+    a_prev_hdg[n] = own_hdg;
+    a_prev_lat[n] = own_lat;
+    a_prev_lon[n] = own_lon;
+
+    uint32_t render_start = (uint32_t)esp_timer_get_time();
+    if (range_id != a_ring_range[n]) build_rings(n, range_id);
 
     // Head-up: rotate by heading, falling back to COG
     float ref_hdg = isnan(own_hdg) ? own_cog : own_hdg;
@@ -491,90 +761,126 @@ void ais_display_update(int n, float own_lat, float own_lon,
         lv_obj_set_pos(a_north[n], nx, ny);   // only redraws if it moved
     }
 
-    // ── AIS targets ──────────────────────────────────────────────────────────
-    if (g_ais_mutex && xSemaphoreTake(g_ais_mutex, pdMS_TO_TICKS(20))) {
-        int visible_count = 0;
-        bool have_own = !isnan(own_lat) && !isnan(own_lon);
-        float tgt_dist[AIS_MAX_TARGETS];   // < 0 when not on the plot
-        for (int t = 0; t < AIS_MAX_TARGETS; t++) {
-            bool show = false;
-            tgt_dist[t] = -1.0f;
-            const AisTarget& tg = g_ais_targets[t];
-            if (have_own && t < g_ais_target_count && tg.valid && tg.has_pos &&
-                now - tg.seen_ms <= AIS_TARGET_EXPIRE_MS) {
-                float dist_m = haversine_m(own_lat, own_lon, tg.lat, tg.lon);
-                if (dist_m <= range_m) {
-                    show = true;
-                    float brg = bearing_deg(own_lat, own_lon, tg.lat, tg.lon);
-                    float rel_rad = (brg - rot) * DEG_TO_RAD;
-                    float r_px = (dist_m / range_m) * PLOT_RADIUS;
-                    int tx = DISPLAY_CX + (int)(r_px * sinf(rel_rad));
-                    int ty = DISPLAY_CY - (int)(r_px * cosf(rel_rad));
+    // ── Targets in range, nearest first; the nearest AIS_MAX_DRAWN are drawn ─
+    bool have_own = !isnan(own_lat) && !isnan(own_lon);
+    int in_range = 0, visible_count = 0;
+    for (int t = 0; t < draw_count && have_own; t++) {
+        AisDrawTarget& tgt = g_ais_draw[t];
+        float dist_m = haversine_m(own_lat, own_lon, tgt.lat, tgt.lon);
+        float fraction;
+        if (!ais_range_project(dist_m, range_m, &fraction)) continue;
+        tgt.dist_m = dist_m;
+        if (!tgt.lost) visible_count++;
+        g_ais_draw[in_range++] = tgt;   // compact in place (in_range <= t)
+    }
+    std::sort(g_ais_draw, g_ais_draw + in_range,
+              [](const AisDrawTarget& a, const AisDrawTarget& b) { return a.dist_m < b.dist_m; });
+    int shown = std::min(in_range, AIS_MAX_DRAWN);
 
-                    // Triangle pointing along the target's COG (head-up)
-                    float ta = (tg.cog - rot) * DEG_TO_RAD;
-                    int bx  = tx + (int)(TARGET_SIZE * sinf(ta));
-                    int by  = ty - (int)(TARGET_SIZE * cosf(ta));
-                    int plx = tx + (int)(TARGET_SIZE * 0.5f * sinf(ta + 2.4f));
-                    int ply = ty - (int)(TARGET_SIZE * 0.5f * cosf(ta + 2.4f));
-                    int srx = tx + (int)(TARGET_SIZE * 0.5f * sinf(ta - 2.4f));
-                    int sry = ty - (int)(TARGET_SIZE * 0.5f * cosf(ta - 2.4f));
-                    int mx = min(bx, min(plx, srx)), my = min(by, min(ply, sry));
-                    lv_point_t pts[4] = {
-                        {(lv_coord_t)(bx - mx),  (lv_coord_t)(by - my)},
-                        {(lv_coord_t)(plx - mx), (lv_coord_t)(ply - my)},
-                        {(lv_coord_t)(srx - mx), (lv_coord_t)(sry - my)},
-                        {(lv_coord_t)(bx - mx),  (lv_coord_t)(by - my)}};
-                    lv_obj_t* ln = a_tgt_line[n][t];
-                    if (memcmp(pts, a_tgt_pts[n][t], sizeof(pts)) != 0) {
-                        lv_obj_invalidate(ln);   // clear the old shape
-                        memcpy(a_tgt_pts[n][t], pts, sizeof(pts));
-                        lv_line_set_points(ln, a_tgt_pts[n][t], 4);
-                    }
-                    lv_obj_set_pos(ln, mx, my);
-
-                    // Name under the triangle (shown below for the nearest ones)
-                    set_text_if_changed(a_tgt_name[n][t], tg.name[0] ? tg.name : tg.mmsi);
-                    lv_obj_set_pos(a_tgt_name[n][t], tx - DISPLAY_CX, ty + TARGET_SIZE + 2);
-                    tgt_dist[t] = dist_m;
-                    visible_count++;
-                }
-            }
-            set_shown(a_tgt_line[n][t], show);
+    ais_select::Plotted* plotted = a_plotted[n];
+    size_t plot_count = 0;
+    for (int t = 0; t < AIS_MAX_DRAWN; t++) {
+        lv_obj_t* ln = a_tgt_line[n][t];
+        if (t >= shown) {
+            set_shown(ln, false);
+            continue;
         }
+        const AisDrawTarget& tg = g_ais_draw[t];
+        float brg = bearing_deg(own_lat, own_lon, tg.lat, tg.lon);
+        float rel_rad = (brg - rot) * DEG_TO_RAD;
+        float r_px = (tg.dist_m / range_m) * PLOT_RADIUS;
+        int tx = DISPLAY_CX + (int)(r_px * sinf(rel_rad));
+        int ty = DISPLAY_CY - (int)(r_px * cosf(rel_rad));
 
-        // Name every target on the plot, or only the nearest AIS_MAX_NAMES
-        // when there are more, so a busy plot doesn't fill with text
-        for (int t = 0; t < AIS_MAX_TARGETS; t++) {
-            bool show_name = false;
-            if (tgt_dist[t] >= 0.0f) {
-                int nearer = 0;
-                for (int u = 0; u < AIS_MAX_TARGETS && nearer < AIS_MAX_NAMES; u++) {
-                    if (u != t && tgt_dist[u] >= 0.0f &&
-                        (tgt_dist[u] < tgt_dist[t] || (tgt_dist[u] == tgt_dist[t] && u < t)))
-                        nearer++;
-                }
-                show_name = nearer < AIS_MAX_NAMES;
-            }
-            set_shown(a_tgt_name[n][t], show_name);
+        // Triangle pointing along the target's COG (head-up)
+        float ta = ((isfinite(tg.cog) ? tg.cog : 0.0f) - rot) * DEG_TO_RAD;
+        int bx  = tx + (int)(TARGET_SIZE * sinf(ta));
+        int by  = ty - (int)(TARGET_SIZE * cosf(ta));
+        int plx = tx + (int)(TARGET_SIZE * 0.5f * sinf(ta + 2.4f));
+        int ply = ty - (int)(TARGET_SIZE * 0.5f * cosf(ta + 2.4f));
+        int srx = tx + (int)(TARGET_SIZE * 0.5f * sinf(ta - 2.4f));
+        int sry = ty - (int)(TARGET_SIZE * 0.5f * cosf(ta - 2.4f));
+        int mx = std::min({bx, plx, srx}), my = std::min({by, ply, sry});
+        lv_point_t pts[4] = {
+            {(lv_coord_t)(bx - mx),  (lv_coord_t)(by - my)},
+            {(lv_coord_t)(plx - mx), (lv_coord_t)(ply - my)},
+            {(lv_coord_t)(srx - mx), (lv_coord_t)(sry - my)},
+            {(lv_coord_t)(bx - mx),  (lv_coord_t)(by - my)}};
+        if (memcmp(pts, a_tgt_pts[n][t], sizeof(pts)) != 0) {
+            lv_obj_invalidate(ln);   // clear the old shape
+            memcpy(a_tgt_pts[n][t], pts, sizeof(pts));
+            lv_line_set_points(ln, a_tgt_pts[n][t], 4);
         }
-        xSemaphoreGive(g_ais_mutex);
+        lv_obj_set_pos(ln, mx, my);
+        // Lost targets (no position for 6 min) are orange until removed
+        lv_color_t col = tg.lost ? col_lost() : motion_color(tg.motion);
+        if (a_tgt_col[n][t] != col.full) {
+            lv_obj_set_style_line_color(ln, col, 0);
+            a_tgt_col[n][t] = col.full;
+        }
+        set_shown(ln, true);
 
-        char buf[16];
-        snprintf(buf, sizeof(buf), "TGT: %d", visible_count);
-        set_text_if_changed(a_tgt_lbl[n], buf);
+        // Name under the triangle (shown below for the nearest ones)
+        char id[12];
+        snprintf(id, sizeof(id), "%lu", (unsigned long)tg.mmsi);
+        canvas_label_if_changed(a_tgt_name[n][t], tg.name[0] ? tg.name : id);
+        lv_obj_set_pos(a_tgt_name[n][t], tx - DISPLAY_CX, ty + TARGET_SIZE + 2);
+
+        if (plotted)
+            plotted[plot_count++] = {tg.mmsi, (int16_t)tx, (int16_t)ty, tg.dist_m,
+                                     tg.motion == ais::Motion::Moving, tg.lost};
     }
 
+    // ── Selected vessel: keep it, or pick another if it has gone ───────────
+    AisInfo& info = a_info[n];
+    int sel = -1;
+    if (info.open && plot_count) {
+        sel = info.mmsi ? ais_select::find(plotted, plot_count, info.mmsi) : -1;
+        if (sel < 0) sel = info.mmsi ? ais_select::replacement(plotted, plot_count, info.last_range_m)
+                                     : ais_select::default_pick(plotted, plot_count);
+    }
+    for (int c = 0; c < 4; ++c) {
+        if (sel >= 0) {
+            int x = plotted[sel].x + bracket_sx[c] * SELECT_BOX;
+            int y = plotted[sel].y + bracket_sy[c] * SELECT_BOX;
+            lv_obj_set_pos(a_bracket[n][c], x - (bracket_sx[c] > 0 ? SELECT_ARM : 0),
+                                            y - (bracket_sy[c] > 0 ? SELECT_ARM : 0));
+        }
+        set_shown(a_bracket[n][c], sel >= 0);
+    }
+
+    // Name the nearest AIS_MAX_NAMES, so a busy plot doesn't fill with text.
+    // No names while the info card is open: it names the selected vessel.
+    for (int t = 0; t < AIS_MAX_DRAWN; t++)
+        set_shown(a_tgt_name[n][t], !info.open && t < shown && t < AIS_MAX_NAMES);
+
     // ── Info labels ──────────────────────────────────────────────────────────
-    char buf[32];
-    snprintf(buf, sizeof(buf), range >= 1.0f ? "%.0f NM" : "%.1f NM", range);
-    set_text_if_changed(a_range_lbl[n], buf);
-    if (isnan(own_sog)) snprintf(buf, sizeof(buf), "SOG ---");
-    else                snprintf(buf, sizeof(buf), "SOG %.1f kn", own_sog);
-    set_text_if_changed(a_sog_lbl[n], buf);
+    char buf[24];
+    canvas_label_if_changed(a_range_lbl[n], range->label);
+    snprintf(buf, sizeof(buf), "TGT: %d", visible_count);
+    canvas_label_if_changed(a_tgt_lbl[n], buf);
+    char sog_text[16];
+    fmt_speed(sog_text, sizeof(sog_text), own_sog);
+    snprintf(buf, sizeof(buf), isfinite(own_sog) ? "SOG %s" : "SOG ---", sog_text);
+    canvas_label_if_changed(a_sog_lbl[n], buf);
     if (isnan(own_cog)) snprintf(buf, sizeof(buf), "COG ---");
     else                snprintf(buf, sizeof(buf), "COG %03.0f\xc2\xb0", own_cog);
-    set_text_if_changed(a_cog_lbl[n], buf);
+    canvas_label_if_changed(a_cog_lbl[n], buf);
+
+    // ── Info box: card data, then the nearest-first list for the arrows ─────
+    if (info.open) {
+        if (sel >= 0) {
+            info.mmsi = plotted[sel].mmsi;
+            info.last_range_m = plotted[sel].range_m;
+        }
+        // plotted[i] is g_ais_draw[i], already nearest first
+        ais_card_update(n, sel, sel + 1, (int)plot_count, own_lat, own_lon, own_cog, own_sog);
+        a_card_vel[n] = vel;
+    }
+    a_plotted_count[n] = plotted ? plot_count : 0;
+    ais_info_show(n);
+
+    Lvgl_RecordRender(true, (uint32_t)esp_timer_get_time() - render_start);
 }
 
 // ─── Public: Destroy ─────────────────────────────────────────────────────────
@@ -582,6 +888,7 @@ void ais_display_destroy(int n) {
     if (n < 0 || n >= NUM_SCREENS) return;
 
     if (a_bg[n]) { lv_obj_del(a_bg[n]); a_bg[n] = NULL; }   // deletes all children
+    a_touch[n] = NULL;
     a_range_lbl[n] = NULL;
     a_sog_lbl[n] = NULL;
     a_cog_lbl[n] = NULL;
@@ -590,7 +897,16 @@ void ais_display_destroy(int n) {
     a_zoom_btn[n][0] = a_zoom_btn[n][1] = NULL;
     for (int r = 0; r < AIS_MAX_RINGS; r++) a_ring[n][r] = NULL;
     a_ring_range[n] = -1;
-    for (int t = 0; t < AIS_MAX_TARGETS; t++) { a_tgt_line[n][t] = NULL; a_tgt_name[n][t] = NULL; }
+    for (auto& b : a_bracket[n]) b = NULL;
+    if (a_tgt_line && a_tgt_name)
+        for (int t = 0; t < AIS_MAX_DRAWN; t++) { a_tgt_line[n][t] = NULL; a_tgt_name[n][t] = NULL; }
+    a_swipe[n] = NULL;
+    a_info_btn[n] = a_card[n] = a_prev_btn[n] = a_next_btn[n] = NULL;
+    a_card_title[n] = a_card_status[n] = a_card_count[n] = NULL;
+    for (auto& v : a_card_val[n]) v = NULL;
+    free(a_plotted[n]);  // psram_array uses heap_caps_calloc/calloc; both free() safely
+    a_plotted[n] = NULL;
+    a_plotted_count[n] = 0;
 }
 
 // ─── Public: Fetch AIS targets from Signal K REST API ────────────────────────
@@ -611,10 +927,21 @@ void ais_fetch_targets(const char* server_ip, uint16_t server_port) {
     g_ais_last_fetch = now;
 
     if (!g_ais_mutex) g_ais_mutex = xSemaphoreCreateMutex();
+    if (!g_ais_mutex) {
+        Serial.println("[AIS] mutex allocation failed");
+        return;
+    }
 
     // Fetch own vessel identifier from Signal K (e.g. "vessels.urn:mrn:imo:mmsi:123456789")
     // Cache it — it never changes during a session.
     static String self_key;
+    static String self_server;
+    String endpoint = String(server_ip) + ":" + String(server_port);
+    if (self_server != endpoint) {
+        self_key = "";
+        g_ais_self_key_failed = false;
+        self_server = endpoint;
+    }
     if (self_key.isEmpty() && !g_ais_self_key_failed) {
         HTTPClient hSelf;
         char selfUrl[128];
@@ -652,14 +979,16 @@ void ais_fetch_targets(const char* server_ip, uint16_t server_port) {
     // The full list is often 100 KB or more, nearly all of it our own vessel's
     // data, and nested deeper than ArduinoJson's default limit of 10 levels
     // (e.g. notifications.electrical.ac.shore.phase.A.current.values...).
+    // The speed's timestamp and source are kept for motion confirmation.
     JsonDocument filter;
     filter["*"]["navigation"]["position"]["value"] = true;
     filter["*"]["navigation"]["position"]["latitude"] = true;
     filter["*"]["navigation"]["position"]["longitude"] = true;
     filter["*"]["navigation"]["courseOverGroundTrue"]["value"] = true;
     filter["*"]["navigation"]["speedOverGround"]["value"] = true;
+    filter["*"]["navigation"]["speedOverGround"]["timestamp"] = true;
+    filter["*"]["navigation"]["speedOverGround"]["$source"] = true;
     filter["*"]["name"] = true;
-    filter["*"]["mmsi"] = true;
 
     BasicJsonDocument<PsramAllocatorAis> doc(16384);
     DeserializationError err = deserializeJson(doc, http.getStream(),
@@ -671,6 +1000,10 @@ void ais_fetch_targets(const char* server_ip, uint16_t server_port) {
         if (g_ais_fail_count == 1) Serial.printf("[AIS] vessels parse error: %s\n", err.c_str());
         return;
     }
+    if (!doc.is<JsonObject>()) {
+        Serial.println("[AIS] Expected a vessel object; keeping the previous snapshot");
+        return;
+    }
 
     // Success — reset failure tracking
     g_ais_fail_count = 0;
@@ -678,7 +1011,16 @@ void ais_fetch_targets(const char* server_ip, uint16_t server_port) {
 
     if (!xSemaphoreTake(g_ais_mutex, pdMS_TO_TICKS(100))) return;
 
-    g_ais_target_count = 0;
+    // Reconcile by full vessel identity so cached polls preserve motion history.
+    static String snapshot_server;
+    if (snapshot_server != endpoint) {
+        g_ais_store.begin_snapshot();
+        g_ais_store.end_snapshot();
+        snapshot_server = endpoint;
+    }
+    g_ais_store.begin_snapshot();
+    uint32_t now_ms = millis();
+    bool missing_freshness = false;
     JsonObject vessels = doc.as<JsonObject>();
     for (JsonPair kv : vessels) {
         const char* key = kv.key().c_str();
@@ -704,98 +1046,74 @@ void ais_fetch_targets(const char* server_ip, uint16_t server_port) {
         }
         if (isnan(lat) || isnan(lon)) continue;
 
-        // Nearest first when there are more vessels than slots
-        int slot = ais_alloc_slot(lat, lon);
-        if (slot < 0) continue;
-        AisTarget& tgt = g_ais_targets[slot];
-        memset(&tgt, 0, sizeof(tgt));   // zeroed padding keeps the change check below stable
-        strncpy(tgt.id, key, sizeof(tgt.id) - 1);
-        tgt.lat = lat;
-        tgt.lon = lon;
-        tgt.valid = true;
-        tgt.has_pos = true;
-        tgt.seen_ms = (uint32_t)now;    // fresh, so ais_alloc_slot doesn't count it as expired
-
         // COG (Signal K stores radians)
-        tgt.cog = 0;
+        float cog = NAN;
         if (nav.containsKey("courseOverGroundTrue")) {
             JsonVariant cogv = nav["courseOverGroundTrue"];
-            tgt.cog = convert_angle_rad(cogv.containsKey("value") ? cogv["value"].as<float>() : cogv.as<float>());
+            JsonVariantConst value = cogv.is<JsonObject>() ? cogv["value"].as<JsonVariantConst>()
+                                                         : cogv.as<JsonVariantConst>();
+            if (value.is<float>()) cog = value.as<float>() * RAD_TO_DEG;
         }
 
         // SOG (Signal K stores m/s)
-        tgt.sog = 0;
+        float sog = NAN;
+        uint64_t speed_timestamp = 0;
+        const char* speed_source = "";
         if (nav.containsKey("speedOverGround")) {
             JsonVariant sogv = nav["speedOverGround"];
-            float sog_ms = sogv.containsKey("value") ? sogv["value"].as<float>() : sogv.as<float>();
-            tgt.sog = convert_speed(sog_ms);
+            JsonVariantConst value = sogv.is<JsonObject>() ? sogv["value"].as<JsonVariantConst>()
+                                                         : sogv.as<JsonVariantConst>();
+            if (value.is<float>()) sog = ais::speed_knots(value.as<float>());
+            speed_timestamp = ais::observation_time_ms(sogv["timestamp"] | "");
+            speed_source = sogv["$source"] | "";
         }
-
-        // Vessel name
-        tgt.name[0] = '\0';
+        if (!speed_timestamp) missing_freshness = true;
+        const char* name = nullptr;
         if (vessel.containsKey("name")) {
-            const char* nm = vessel["name"].is<const char*>() ? vessel["name"].as<const char*>() : NULL;
-            if (!nm && vessel["name"].containsKey("value"))
-                nm = vessel["name"]["value"].as<const char*>();
-            if (nm) { strncpy(tgt.name, nm, 20); tgt.name[20] = '\0'; }
+            name = vessel["name"].is<const char*>() ? vessel["name"].as<const char*>() : nullptr;
+            if (!name && vessel["name"].containsKey("value"))
+                name = vessel["name"]["value"].as<const char*>();
         }
-
-        // MMSI
-        tgt.mmsi[0] = '\0';
-        if (vessel.containsKey("mmsi")) {
-            const char* m = vessel["mmsi"].as<const char*>();
-            if (m) { strncpy(tgt.mmsi, m, 11); tgt.mmsi[11] = '\0'; }
-        } else if (strlen(key) <= 11) {
-            strncpy(tgt.mmsi, key, 11);
-            tgt.mmsi[11] = '\0';
-        }
-
+        if (!g_ais_store.update_snapshot(key, lat, lon, cog, sog, speed_timestamp,
+                                         speed_source, now_ms, (float)g_nav_latitude,
+                                         (float)g_nav_longitude, name))
+            Serial.printf("[AIS] snapshot target rejected (identity, metadata or capacity): %s\n", key);
     }
-
-    // Only bump the generation (and so update the plot) if the list changed:
-    // position, course, speed and name of each target.
-    static uint32_t last_hash = 0;
-    uint32_t h = 2166136261u ^ (uint32_t)g_ais_target_count;
-    for (int i = 0; i < g_ais_target_count; i++) {
-        const uint8_t* b = (const uint8_t*)&g_ais_targets[i];
-        for (size_t k = 0; k < offsetof(AisTarget, mmsi); k++) { h ^= b[k]; h *= 16777619u; }
-    }
-    if (h != last_hash) { last_hash = h; g_ais_gen++; }
-    static int last_count = -1;
-    if (g_ais_target_count != last_count) {
-        last_count = g_ais_target_count;
-        Serial.printf("[AIS] %d targets (read in %lu ms)\n", last_count, millis() - now);
-    }
-
+    g_ais_store.end_snapshot();
     xSemaphoreGive(g_ais_mutex);
+    static uint32_t last_freshness_warning = 0;
+    if (missing_freshness && (!last_freshness_warning || now_ms - last_freshness_warning >= 60000)) {
+        Serial.println("[AIS] Missing/invalid SOG timestamp; no low-speed motion confirmation");
+        last_freshness_warning = now_ms;
+    }
 }
 
-// ─── N2K AIS target update (called from NMEA 2000 PGN handlers) ─────────────
+// ─── N2K / NMEA0183 AIS target update ───────────────────────────────────────
 void ais_n2k_update_position(uint32_t mmsi, double lat, double lon,
                              double cog_deg, double sog_kn) {
+    ais_update_position_report(mmsi, lat, lon, cog_deg, sog_kn, 60);
+}
+
+void ais_update_position_report(uint32_t mmsi, double lat, double lon,
+                                double cog_deg, double sog_kn, uint8_t second) {
     // Filter own vessel by MMSI
     extern String saved_own_mmsi;
     if (saved_own_mmsi.length() > 0 && (uint32_t)saved_own_mmsi.toInt() == mmsi) return;
 
+    if (!g_ais_mutex) g_ais_mutex = xSemaphoreCreateMutex();
+    if (!g_ais_mutex) {
+        Serial.println("[AIS] mutex allocation failed");
+        return;
+    }
+    if (!xSemaphoreTake(g_ais_mutex, pdMS_TO_TICKS(50))) return;
+    g_ais_store.update_position(mmsi, (float)lat, (float)lon, (float)cog_deg, (float)sog_kn,
+                                millis(), (float)g_nav_latitude, (float)g_nav_longitude, false, second);
+    xSemaphoreGive(g_ais_mutex);
+}
+
+void ais_reset_stream_motion() {
     if (!g_ais_mutex || !xSemaphoreTake(g_ais_mutex, pdMS_TO_TICKS(50))) return;
-    char id[12];
-    snprintf(id, sizeof(id), "%lu", (unsigned long)mmsi);
-    int idx = ais_find(id);
-    if (idx < 0) {
-        idx = ais_add(id, (float)lat, (float)lon);
-        if (idx >= 0 && !g_ais_targets[idx].mmsi[0]) strncpy(g_ais_targets[idx].mmsi, id, sizeof(g_ais_targets[idx].mmsi) - 1);
-    }
-    if (idx >= 0) {
-        AisTarget& t = g_ais_targets[idx];
-        if (!t.has_pos || t.lat != (float)lat || t.lon != (float)lon ||
-            t.cog != (float)cog_deg || t.sog != (float)sog_kn) g_ais_gen++;
-        t.lat = (float)lat;
-        t.lon = (float)lon;
-        t.cog = (float)cog_deg;
-        t.sog = (float)sog_kn;
-        t.has_pos = true;
-        t.seen_ms = millis();
-    }
+    g_ais_store.reset_stream_motion();
     xSemaphoreGive(g_ais_mutex);
 }
 
@@ -805,14 +1123,12 @@ void ais_n2k_update_name(uint32_t mmsi, const char* name) {
     extern String saved_own_mmsi;
     if (saved_own_mmsi.length() > 0 && (uint32_t)saved_own_mmsi.toInt() == mmsi) return;
 
-    if (!g_ais_mutex || !xSemaphoreTake(g_ais_mutex, pdMS_TO_TICKS(50))) return;
-    char id[12];
-    snprintf(id, sizeof(id), "%lu", (unsigned long)mmsi);
-    name_cache_put(id, name, id);   // kept even if the target has no slot yet
-    int idx = ais_find(id);
-    if (idx >= 0 && strncmp(g_ais_targets[idx].name, name, sizeof(g_ais_targets[idx].name) - 1) != 0) {
-        strncpy(g_ais_targets[idx].name, name, sizeof(g_ais_targets[idx].name) - 1);
-        g_ais_gen++;
+    if (!g_ais_mutex) g_ais_mutex = xSemaphoreCreateMutex();
+    if (!g_ais_mutex) {
+        Serial.println("[AIS] mutex allocation failed");
+        return;
     }
+    if (!xSemaphoreTake(g_ais_mutex, pdMS_TO_TICKS(50))) return;
+    g_ais_store.update_name(mmsi, name, millis());
     xSemaphoreGive(g_ais_mutex);
 }

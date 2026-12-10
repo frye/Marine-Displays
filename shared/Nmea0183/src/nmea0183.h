@@ -43,6 +43,7 @@ struct AisReport {
     bool position = false;
     double latitude = 0, longitude = 0;
     double cog = 0, sog = 0; // degrees true, knots; NAN if unavailable
+    uint8_t second = 60; // UTC second, 60-63 indicate unavailable/special status
     char name[21] = {};
 };
 
@@ -53,6 +54,7 @@ public:
     virtual void position(double latitude, double longitude) = 0;
     virtual void datetime(const char* iso8601) = 0;
     virtual void ais(const AisReport&) = 0;
+    virtual void ais_reset() {}
 };
 
 struct Counters {
