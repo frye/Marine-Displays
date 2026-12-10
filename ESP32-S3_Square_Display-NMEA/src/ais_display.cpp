@@ -2,6 +2,7 @@
 #include "ais_display.h"
 #include "ais_targets.h"
 #include "ais_select.h"
+#include "ais_vector.h"
 #include "display_refresh.h"
 #include "canvas_render.h"
 #include "dirty_rects.h"
@@ -59,6 +60,7 @@ static lv_obj_t*   a_bg[NUM_SCREENS]        = {};
 static lv_obj_t*   a_canvas[NUM_SCREENS]    = {};
 static lv_color_t* a_cbuf[NUM_SCREENS]      = {};
 static lv_obj_t*   a_range_lbl[NUM_SCREENS] = {};
+static lv_obj_t*   a_vect_lbl[NUM_SCREENS]  = {};
 static lv_obj_t*   a_sog_lbl[NUM_SCREENS]   = {};
 static lv_obj_t*   a_cog_lbl[NUM_SCREENS]   = {};
 static lv_obj_t*   a_tgt_lbl[NUM_SCREENS]   = {};
@@ -80,6 +82,7 @@ struct AisItem {
     dirty_rects::Rect rect;
     int16_t pts[6];   // "N": x, y, width; target: bow, port, starboard
     int16_t cx, cy;   // target centre, used for the selection brackets
+    ais_vector::Vector vector;  // drawn behind every symbol; included in rect
     bool north, lost, selected;
     ais::Motion motion;
 
@@ -87,6 +90,7 @@ struct AisItem {
         if (north != o.north || lost != o.lost || motion != o.motion
             || selected != o.selected) return false;
         if (memcmp(pts, o.pts, sizeof(pts)) != 0) return false;
+        if (!(vector == o.vector)) return false;
         return !selected || (cx == o.cx && cy == o.cy);
     }
 };
@@ -249,6 +253,23 @@ static void ais_draw_static(lv_obj_t* canvas, const AisRangePreset* range, lv_co
     }
 }
 
+static ais_vector::Plot ais_vector_plot(float range_m, float rotation_deg, uint8_t range_id) {
+    return {DISPLAY_CX, DISPLAY_CY, PLOT_RADIUS, range_m, rotation_deg,
+            (float)ais_vector::horizon(range_id).seconds, TARGET_SIZE};
+}
+
+// Vectors are drawn before all symbols. Own ship lives in the cached layer, so
+// skip its outline and interior here to keep it in front of crossing vectors.
+static void ais_draw_vector(lv_obj_t* canvas, const ais_vector::Plot& plot, const AisItem& it) {
+    if (it.north || !it.vector.shown) return;
+    lv_color_t col = motion_color(it.motion);
+    ais_vector::raster(plot, it.vector, [&](int x, int y) {
+        int dx = abs(x - DISPLAY_CX), dy = abs(y - DISPLAY_CY);
+        if (dy <= OWN_SHIP_SIZE && dx <= (OWN_SHIP_SIZE - dy) * 6 / 10) return;
+        canvas_plot_pixel(canvas, x, y, col);
+    });
+}
+
 static void ais_draw_item(lv_obj_t* canvas, const AisItem& it) {
     if (it.north) {
         canvas_text(canvas, it.pts[0], it.pts[1], it.pts[2], lv_color_make(255, 50, 50), "N");
@@ -311,6 +332,7 @@ static void ais_tap(int n, int role, lv_point_t p) {
             if (next == previous || !save_ais_range(n, next)) return;
             ais_zoom_update(n);
             canvas_label_if_changed(a_range_lbl[n], ais_range_preset(next)->label);
+            canvas_label_if_changed(a_vect_lbl[n], ais_vector::horizon(next).label);
             a_force_redraw[n] = true;
             break;
         }
@@ -586,6 +608,7 @@ void ais_display_create(int n) {
     lv_color_t green = lv_color_make(100, 200, 100);
     lv_color_t grey  = lv_color_make(200, 200, 200);
     make_label(a_range_lbl[n], "",        green, LV_ALIGN_TOP_LEFT,     8,   8);
+    make_label(a_vect_lbl[n],  "",        green, LV_ALIGN_TOP_LEFT,     8,  28);
     make_label(a_tgt_lbl[n],   "TGT: 0", green, LV_ALIGN_TOP_RIGHT,  -68,  8);
     make_label(a_cog_lbl[n],   "COG ---", grey,  LV_ALIGN_BOTTOM_LEFT,  8, -28);
     make_label(a_sog_lbl[n],   "SOG ---", grey,  LV_ALIGN_BOTTOM_LEFT,  8,  -8);
@@ -729,6 +752,8 @@ void ais_display_update(int n, float own_lat, float own_lon,
     ais_select::Plotted* plotted = a_plotted[n];
     size_t plot_count = 0;
     float ref_rot = isnan(ref_hdg) ? 0.0f : ref_hdg;  // head-up uses heading, falls back to COG
+    const ais_vector::Plot vector_plot =
+        ais_vector_plot(range_m, ref_rot, screen_configs[n].graph_time_range);
     for (int t = 0; t < draw_count && !isnan(own_lat) && !isnan(own_lon); t++) {
         const AisDrawTarget& tgt = g_ais_draw[t];
         float dist_m = haversine_m(own_lat, own_lon, tgt.lat, tgt.lon);
@@ -761,6 +786,8 @@ void ais_display_update(int n, float own_lat, float own_lon,
                    std::min({it.pts[1], it.pts[3], it.pts[5]}) - 1,
                    std::max({it.pts[0], it.pts[2], it.pts[4]}) + 1,
                    std::max({it.pts[1], it.pts[3], it.pts[5]}) + 1};
+        it.vector = ais_vector::project(vector_plot, tx, ty, tgt.motion, tgt.lost, tgt.cog, tgt.sog);
+        it.rect = dirty_rects::join(it.rect, it.vector.bounds());
 
         if (plotted) {
             g_plot_src[plot_count] = (uint16_t)t;
@@ -811,6 +838,7 @@ void ais_display_update(int n, float own_lat, float own_lon,
                 a_static_bg[n] = bg_full;
             }
         }
+        for (size_t i = 0; i < item_count; ++i) ais_draw_vector(a_canvas[n], vector_plot, items[i]);
         for (size_t i = 0; i < item_count; ++i) ais_draw_item(a_canvas[n], items[i]);
         lv_obj_invalidate(a_canvas[n]);
     } else if (dirty.size()) {
@@ -822,6 +850,8 @@ void ais_display_update(int n, float own_lat, float own_lon,
                        w * sizeof(lv_color_t));
         }
         // Items touching a dirty area lie wholly inside it (see dirty_rects::collect).
+        for (size_t i = 0; i < item_count; ++i)
+            if (dirty.intersects(items[i].rect)) ais_draw_vector(a_canvas[n], vector_plot, items[i]);
         for (size_t i = 0; i < item_count; ++i)
             if (dirty.intersects(items[i].rect)) ais_draw_item(a_canvas[n], items[i]);
         lv_area_t origin;
@@ -842,6 +872,7 @@ void ais_display_update(int n, float own_lat, float own_lon,
     if (a_range_lbl[n]) {
         canvas_label_if_changed(a_range_lbl[n], range->label);
     }
+    canvas_label_if_changed(a_vect_lbl[n], ais_vector::horizon(screen_configs[n].graph_time_range).label);
     if (a_tgt_lbl[n]) {
         char buf[16];
         snprintf(buf, sizeof(buf), "TGT: %d", visible_count);
@@ -870,6 +901,7 @@ void ais_display_destroy(int n) {
     if (a_bg[n]) { lv_obj_del(a_bg[n]); a_bg[n] = NULL; }
     a_canvas[n] = NULL;
     a_range_lbl[n] = NULL;
+    a_vect_lbl[n] = NULL;
     a_sog_lbl[n] = NULL;
     a_cog_lbl[n] = NULL;
     a_tgt_lbl[n] = NULL;
