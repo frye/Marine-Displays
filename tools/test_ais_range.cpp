@@ -124,6 +124,36 @@ static void test_vector_clipping() {
     assert(shown > 1000);
 }
 
+// Rounded endpoints just inside the ring once let Bresenham step one pixel out,
+// e.g. (55,141)-(51,149) passed through (54,142). Endpoints now stay within
+// radius - 1 so the unfiltered line cannot leave the plot.
+static void test_vector_ring_edge() {
+    Plot p = plot_for(AIS_RANGE_20NM);
+    assert(!ais_vector::inside(p, 54, 142, R));
+    bool old_escaped = false;
+    ais_vector::raster_line(55, 141, 51, 149, [&](int x, int y) {
+        if (!ais_vector::inside(p, x, y, R)) old_escaped = true;
+    });
+    assert(old_escaped);
+
+    auto endpoint_ok = [&](int x, int y) { return ais_vector::inside(p, x, y, R - 1.0f); };
+    int shown = 0;
+    for (int r = 195; r <= 209; ++r)
+        for (int b = 0; b < 360; ++b)
+            for (int c = 0; c < 360; c += 3) {
+                float rad = b * 0.0174533f;
+                float x = std::round(CX + r * std::sin(rad)), y = std::round(CY - r * std::cos(rad));
+                Vector v = moving(p, x, y, (float)c, 40.0f);
+                if (!v.shown) continue;
+                ++shown;
+                assert(endpoint_ok(v.x1, v.y1) && endpoint_ok(v.x2, v.y2));
+                int n = v.end == ais_vector::End::Tick ? 2 : v.end == ais_vector::End::Chevron ? 3 : 0;
+                for (int i = 0; i < n; ++i) assert(endpoint_ok(v.mx[i], v.my[i]));
+                assert_pixels_inside(p, v);
+            }
+    assert(shown > 10000);
+}
+
 static void test_vector_short_and_unavailable() {
     Plot p = plot_for(AIS_RANGE_20NM);  // 5.25 px per knot
     assert(!moving(p, CX, CY, 0.0f, 1.9f).shown);   // 10 px: 2 px beyond the bow
@@ -205,6 +235,7 @@ int main() {
     test_vector_horizons();
     test_vector_scale_and_rotation();
     test_vector_clipping();
+    test_vector_ring_edge();
     test_vector_short_and_unavailable();
 
     std::puts("AIS range selection, compatibility and projection tests passed");

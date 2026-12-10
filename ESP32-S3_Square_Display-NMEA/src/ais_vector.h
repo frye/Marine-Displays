@@ -114,23 +114,29 @@ inline Vector project(const Plot& p, float x, float y, ais::Motion motion, bool 
     const float clip_r = p.radius - 1.0f;
     float entry, edge;
     if (!chord(ox, oy, dx, dy, clip_r, &entry, &edge) || edge <= 0.0f) return v;
-    // A target on the outermost pixel ring may have its bow just outside.
-    const float start = entry > p.bow_px ? entry : p.bow_px;
-
+    // A target on the outermost pixel ring may have its bow just outside, so
+    // start no earlier than where the line enters the plot.
     const float length = sog_kn * KNOT_MS * p.horizon_s / p.range_m * p.radius;
     const bool clipped = length > edge;
-    const float end = clipped ? edge : length;
+    float end = clipped ? edge : length;
+    float start = entry > p.bow_px ? entry : p.bow_px;
     if (end - start < MIN_VISIBLE_PX) return v;
 
     auto rx = [](float f) { return (int16_t)lroundf(f); };
     auto fits = [&](float px, float py) {
         return inside(p, rx(p.cx + px), rx(p.cy + py), clip_r);
     };
+    // Rounding can push an end up to 0.7 px past clip_r; pull it back along the
+    // line (never outward) so the whole Bresenham line stays inside the plot.
+    while (end > start && !fits(ox + end * dx, oy + end * dy)) end -= 0.25f;
+    while (start < end && !fits(ox + start * dx, oy + start * dy)) start += 0.25f;
+    if (end - start < MIN_VISIBLE_PX) return v;
+
     v.shown = true;
-    v.x1 = rx(x + start * dx);
-    v.y1 = rx(y + start * dy);
-    v.x2 = rx(x + end * dx);
-    v.y2 = rx(y + end * dy);
+    v.x1 = rx(p.cx + (ox + start * dx));
+    v.y1 = rx(p.cy + (oy + start * dy));
+    v.x2 = rx(p.cx + (ox + end * dx));
+    v.y2 = rx(p.cy + (oy + end * dy));
 
     if (!clipped) {
         float ex = ox + end * dx, ey = oy + end * dy;
