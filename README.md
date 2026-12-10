@@ -12,6 +12,8 @@ Plug your display into a computer with a USB-C data cable, open the link above i
 
 Want to change the code? The PlatformIO build instructions are in each display's folder.
 
+**Test the 4" NMEA firmware without a board:** the [local simulator](simulator/README.md) runs its normal firmware binary in a browser or Copilot canvas, with touch, saved settings, SD assets and network NMEA input. No CAN connection is needed.
+
 ---
 
 Hi, 
