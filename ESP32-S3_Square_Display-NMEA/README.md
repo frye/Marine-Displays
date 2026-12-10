@@ -67,6 +67,41 @@ Build and upload instructions:
 1. Install PlatformIO and required toolchains.
 2. Open the project root and run `pio run` then `pio run --target upload`.
 
+### Checking display refresh
+
+Anchor Watch batches sensor-driven visual updates at most every 200 ms, and
+unchanged maps and labels are left alone. Alarm checks and track sampling still
+run before the repaint gate.
+
+The AIS radar is built from LVGL objects (rings, targets and labels) rather than
+a full-screen canvas, so a change only redraws the small area around what moved.
+That keeps PSRAM traffic down while the panel is reading the framebuffer, which
+was the cause of the brief sideways shift seen during full repaints. It still
+redraws at most once a second for target reports.
+
+The existing `ENABLE_RGB_DIAG` build flag enables serial `[DISPLAY]` reports
+every five seconds. They show AIS/anchor map render counts and elapsed render
+microseconds, flushed pixels/bytes, maximum flush/LVGL-handler duration, frame
+completion gaps, and free/minimum/largest-block internal RAM plus free PSRAM.
+Render counts/totals and flush traffic cover the reporting interval; flush and
+frame-gap maxima cover the run. These are not CPU-utilization or DMA-underrun
+measurements. The SDK scans one framebuffer; adding an LVGL draw buffer would
+not make scanout double-buffered.
+
+For comparison, record the same input before and after the change: stationary
+AIS, target bursts, heading/position changes, and Anchor Watch with a populated
+track. Check GPS loss/recovery, anchor controls, alarms and screen switching.
+Watch each affected screen for ten minutes and compare position, compass and
+wind too. Use an app-only update that preserves settings and SD assets.
+The simulator can check UI behavior, but only the physical display can confirm
+that the horizontal nudge/flicker is gone.
+
+The repaint-policy host check is `tools\test_display_refresh.cpp`, with the same
+include path as the AIS range check. It also covers the dirty-area merging in
+`src\dirty_rects.h`, kept for canvas screens. Without a local compiler, `pip install ziglang` and
+`python -m ziglang c++ -std=c++17 -IESP32-S3_Square_Display-NMEA\src tools\test_display_refresh.cpp`
+works. SDK upgrades and panel timing changes are not part of this rendering change.
+
 See the main project root for full source code and assets.
 
 Use an SD card for your icons and images. Store icons and PNGs (ideally monochrome images) so you can recolor them in the UI. Convert larger background images to `.bin` files. There is a conversion script in the project to help with this.
