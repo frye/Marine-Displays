@@ -23,6 +23,13 @@ uint64_t observation_time_ms(const char* timestamp); // 0 if unavailable/invalid
 float speed_knots(float metres_per_second);
 const char* motion_label(Motion motion);
 
+// "Hide stationary vessels" leaves vessels confirmed stationary (blue) off the
+// radar, also once they are lost, so moored boats don't crowd out moving ones.
+// Unconfirmed and unknown (grey) vessels might be moving and stay on it.
+inline bool hidden_as_stationary(Motion motion, bool hide_stationary) {
+    return hide_stationary && motion == Motion::Stationary;
+}
+
 struct Target {
     uint32_t mmsi;          // 0 = free slot
     uint32_t position_ms;   // time of the last position report

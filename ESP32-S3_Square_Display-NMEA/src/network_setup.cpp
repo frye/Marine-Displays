@@ -555,6 +555,11 @@ bool ais_show_names(int screen) {
     return screen >= 0 && screen < NUM_SCREENS && ais_show_names_cfg(&screen_configs[screen]);
 }
 
+// AIS screens: stationary vessels left off the plot (see AIS_HIDE_STATIONARY_BIT)
+bool ais_hide_stationary(int screen) {
+    return screen >= 0 && screen < NUM_SCREENS && ais_hide_stationary_cfg(&screen_configs[screen]);
+}
+
 void save_preferences(bool skip_screen_blobs = false) {
     preferences.end();
     if (!preferences.begin(SETTINGS_NAMESPACE, false)) {
@@ -1938,6 +1943,10 @@ void handle_gauges_screen() {
     html += "<div style='margin-bottom:8px;'><label><input type='checkbox' name='ais_names_" + String(s) + "' value='1'"
             + String(ais_show_names(s) ? " checked" : "") + "> Show vessel names</label>"
             "<div style='font-size:0.85em;color:#888'>Names the 10 nearest vessels on the radar. The info box always shows the name.</div></div>";
+    html += "<div style='margin-bottom:8px;'><label><input type='checkbox' name='ais_hide_stat_" + String(s) + "' value='1'"
+            + String(ais_hide_stationary(s) ? " checked" : "") + "> Hide stationary vessels</label>"
+            "<div style='font-size:0.85em;color:#888'>Leaves blue (stationary) vessels off the radar so moving boats stand out, for example in a marina. "
+            "Grey vessels, not yet confirmed moving or stationary, are still shown. HIDDEN under the target count shows how many are left off.</div></div>";
     html += "<div style='margin-bottom:8px;'>";
     html += "<label>Background Colour: <input name='ais_bg_color_" + String(s) + "' type='color' value='" + String(screen_configs[s].number_bg_color[0] ? screen_configs[s].number_bg_color : "#001020") + "'></label></div>";
     } // end displayType == DISPLAY_TYPE_AIS
@@ -2402,12 +2411,16 @@ void handle_save_gauges() {
                         screen_configs[s].graph_time_range = (uint8_t)config_server.arg(aisRangeKey).toInt();
                     }
 
-                    // AIS vessel names — a checkbox, so it is only sent when ticked.
-                    // The range select is always sent with an AIS screen's settings.
+                    // AIS vessel names and hiding stationary vessels — checkboxes, so
+                    // they are only sent when ticked. The range select is always sent
+                    // with an AIS screen's settings.
                     if (screen_configs[s].display_type == DISPLAY_TYPE_AIS && config_server.hasArg(aisRangeKey)) {
                         ais_set_show_names_cfg(&screen_configs[s], config_server.hasArg("ais_names_" + String(s)));
+                        ais_set_hide_stationary_cfg(&screen_configs[s], config_server.hasArg("ais_hide_stat_" + String(s)));
                     } else if (screen_configs[s].display_type != DISPLAY_TYPE_AIS) {
-                        ais_set_show_names_cfg(&screen_configs[s], 0);  // leave graph chart types clean
+                        // leave graph chart types clean
+                        ais_set_show_names_cfg(&screen_configs[s], 0);
+                        ais_set_hide_stationary_cfg(&screen_configs[s], 0);
                     }
 
                     // AIS background colour — only apply for AIS screens

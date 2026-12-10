@@ -86,6 +86,9 @@ void load_preferences();
 // AIS screen: show vessel names on the radar (off unless turned on)
 bool ais_show_names(int screen);
 
+// AIS screen: leave stationary (blue) vessels off the radar (off unless turned on)
+bool ais_hide_stationary(int screen);
+
 // Dump loaded `screen_configs` to the log for debugging
 void dump_screen_configs();
 

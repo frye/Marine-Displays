@@ -200,6 +200,32 @@ static void test_motion_confirmation_and_spikes() {
     assert(report(0, 22000 + LOST_AFTER_MS) == Motion::Stationary);
 }
 
+static void test_hide_stationary_filter() {
+    // Only vessels confirmed blue are hidden; grey ones might be moving.
+    Target slots[1];
+    TargetStore s(slots, 1);
+    auto report = [&](float speed, uint32_t now) {
+        assert(s.update_position(1, OWN_LAT, OWN_LON, 90, speed, now, OWN_LAT, OWN_LON));
+    };
+    auto hidden = [&](bool on) { return hidden_as_stationary(find(s, 1)->motion, on); };
+    report(0.1f, 0);
+    assert(!hidden(true));                   // one slow report: still grey
+    report(0.1f, 1000);
+    assert(hidden(true) && !hidden(false));  // blue, hidden only with the setting on
+    // A moored boat that goes quiet stays hidden instead of reappearing orange.
+    assert(s.state(*find(s, 1), 1000 + LOST_AFTER_MS) == State::Lost);
+    assert(hidden(true));
+    // Heard again after the loss it is unconfirmed, so back on the radar.
+    report(0.1f, 2000 + LOST_AFTER_MS);
+    assert(!hidden(true));
+    report(0.1f, 3000 + LOST_AFTER_MS);
+    assert(hidden(true));
+    report(0.6f, 4000 + LOST_AFTER_MS);      // leaving the berth shows at once
+    assert(!hidden(true));
+    report(NAN, 5000 + LOST_AFTER_MS);
+    assert(!hidden(true));                   // unknown speed stays visible
+}
+
 static void test_report_freshness_and_lifecycle() {
     Target slots[1];
     TargetStore s(slots, 1);
@@ -304,6 +330,7 @@ int main() {
     test_unknown_own_position_replaces_stalest();
     test_revision_and_wraparound();
     test_motion_confirmation_and_spikes();
+    test_hide_stationary_filter();
     test_report_freshness_and_lifecycle();
     test_snapshot_motion_and_identity();
     test_speed_units_and_source_times();

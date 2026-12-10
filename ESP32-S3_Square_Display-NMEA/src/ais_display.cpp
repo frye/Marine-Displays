@@ -74,6 +74,7 @@ static lv_obj_t*   a_vect_lbl[NUM_SCREENS]  = {};
 static lv_obj_t*   a_sog_lbl[NUM_SCREENS]   = {};
 static lv_obj_t*   a_cog_lbl[NUM_SCREENS]   = {};
 static lv_obj_t*   a_tgt_lbl[NUM_SCREENS]   = {};
+static lv_obj_t*   a_hidden_lbl[NUM_SCREENS] = {};  // "HIDDEN: n" while stationary vessels are hidden
 static lv_obj_t*   a_north[NUM_SCREENS]     = {};
 static lv_obj_t*   a_ring[NUM_SCREENS][AIS_MAX_RINGS] = {};
 static int         a_ring_range[NUM_SCREENS] = {-1,-1,-1,-1,-1};
@@ -658,6 +659,8 @@ void ais_display_create(int n) {
     make_label(a_range_lbl[n], "",        green, LV_ALIGN_TOP_LEFT,     8,   8);
     make_label(a_vect_lbl[n],  "",        green, LV_ALIGN_TOP_LEFT,     8,  28);
     make_label(a_tgt_lbl[n],   "TGT: 0", green, LV_ALIGN_TOP_RIGHT,  -64,  8);
+    make_label(a_hidden_lbl[n], "",      col_stationary(), LV_ALIGN_TOP_RIGHT, -64, 28);
+    lv_obj_add_flag(a_hidden_lbl[n], LV_OBJ_FLAG_HIDDEN);
     make_label(a_cog_lbl[n],   "COG ---", grey,  LV_ALIGN_BOTTOM_LEFT,  8, -28);
     make_label(a_sog_lbl[n],   "SOG ---", grey,  LV_ALIGN_BOTTOM_LEFT,  8,  -8);
 
@@ -792,13 +795,17 @@ void ais_display_update(int n, float own_lat, float own_lon,
     }
 
     // ── Targets in range, nearest first; the nearest AIS_MAX_DRAWN are drawn ─
+    // Hidden stationary vessels are dropped first, so moored boats can't push
+    // moving ones out of the drawn set.
     bool have_own = !isnan(own_lat) && !isnan(own_lon);
-    int in_range = 0, visible_count = 0;
+    bool hide_stationary = ais_hide_stationary(n);
+    int in_range = 0, visible_count = 0, hidden_count = 0;
     for (int t = 0; t < draw_count && have_own; t++) {
         AisDrawTarget& tgt = g_ais_draw[t];
         float dist_m = haversine_m(own_lat, own_lon, tgt.lat, tgt.lon);
         float fraction;
         if (!ais_range_project(dist_m, range_m, &fraction)) continue;
+        if (ais::hidden_as_stationary(tgt.motion, hide_stationary)) { hidden_count++; continue; }
         tgt.dist_m = dist_m;
         if (!tgt.lost) visible_count++;
         g_ais_draw[in_range++] = tgt;   // compact in place (in_range <= t)
@@ -897,6 +904,13 @@ void ais_display_update(int n, float own_lat, float own_lon,
     canvas_label_if_changed(a_vect_lbl[n], ais_vector::horizon(range_id).label);
     snprintf(buf, sizeof(buf), "TGT: %d", visible_count);
     canvas_label_if_changed(a_tgt_lbl[n], buf);
+    // Always shown while the filter is on, so a radar with stationary vessels
+    // left off can't be mistaken for an empty one
+    if (hide_stationary) {
+        snprintf(buf, sizeof(buf), "HIDDEN: %d", hidden_count);
+        canvas_label_if_changed(a_hidden_lbl[n], buf);
+    }
+    set_shown(a_hidden_lbl[n], hide_stationary);
     char sog_text[16];
     fmt_speed(sog_text, sizeof(sog_text), own_sog);
     snprintf(buf, sizeof(buf), isfinite(own_sog) ? "SOG %s" : "SOG ---", sog_text);
@@ -932,6 +946,7 @@ void ais_display_destroy(int n) {
     a_sog_lbl[n] = NULL;
     a_cog_lbl[n] = NULL;
     a_tgt_lbl[n] = NULL;
+    a_hidden_lbl[n] = NULL;
     a_north[n] = NULL;
     a_zoom_btn[n][0] = a_zoom_btn[n][1] = NULL;
     for (int r = 0; r < AIS_MAX_RINGS; r++) a_ring[n][r] = NULL;
