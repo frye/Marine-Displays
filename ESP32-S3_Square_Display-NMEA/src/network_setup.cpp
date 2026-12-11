@@ -319,6 +319,10 @@ static String label_attr(const String& in) {
 uint16_t auto_scroll_sec = 0;
 // Screen-off timeout in minutes (0 = always on)
 uint16_t screen_off_timeout_min = 0;
+// WiFi power setting (WifiPowerSetting); kept out of save_preferences() and
+// the SD copies so only the display's own Settings screen can change it.
+static uint8_t s_wifi_power = WIFI_POWER_SETTING_ON;
+static bool s_wifi_radio_off = false;   // WiFi left off at this boot
 // Skip a single load of preferences when we've just saved, so the UI
 // reflects the in-memory `screen_configs` we just updated instead of
 // reloading possibly-stale NVS values.
@@ -787,6 +791,8 @@ void load_preferences() {
         auto_scroll_sec = preferences.getUShort("auto_scroll", 0);
         unit_system = (UnitSystem)preferences.getUShort("unit_system", (uint16_t)UNIT_NAUTICAL_METRIC);
         screen_off_timeout_min = preferences.getUShort("screen_off_tmout", 0);
+        s_wifi_power = (uint8_t)preferences.getUShort("wifi_power", WIFI_POWER_SETTING_ON);
+        if (s_wifi_power > WIFI_POWER_SETTING_OFF) s_wifi_power = WIFI_POWER_SETTING_ON;
         // Load device settings
         buzzer_mode = (int)preferences.getUShort("buzzer_mode", (uint16_t)buzzer_mode);
         buzzer_cooldown_sec = preferences.getUShort("buzzer_cooldown", buzzer_cooldown_sec);
@@ -3148,6 +3154,15 @@ void handle_device_page() {
     html += "<option value='10'" + String(screen_off_timeout_min==10?" selected":"") + ">10 min</option>";
     html += "<option value='30'" + String(screen_off_timeout_min==30?" selected":"") + ">30 min</option>";
     html += "</select></div>";
+    // WiFi power: Off is deliberately not offered here (Settings screen only),
+    // so the page can't cut off its own connection.
+    html += "<div class='form-row'><label>WiFi:</label><select name='wifi_power'>";
+    html += "<option value='0'" + String(s_wifi_power!=WIFI_POWER_SETTING_SAVE?" selected":"") + ">On</option>";
+    html += "<option value='1'" + String(s_wifi_power==WIFI_POWER_SETTING_SAVE?" selected":"") + ">Power save</option>";
+    html += "</select></div>";
+    html += "<p style='font-size:0.85em;color:#666;margin:2px 0 10px'>Power save lets the radio sleep between router beacons. "
+            "It uses less power, but this page responds more slowly and data from a WiFi gateway or NMEA 0183 over UDP may drop out. "
+            "To turn WiFi off completely (wired NMEA 2000 only), use the Settings screen on the display.</p>";
     // Brightness — V4: unified slider (10-200, with red mode below 110), V3: 4-step slider
     if (is_board_v4()) {
         html += "<div class='form-row'><label>Brightness:</label>";
@@ -3244,6 +3259,11 @@ void handle_save_device() {
         if (sot != 1 && sot != 5 && sot != 10 && sot != 30) sot = 0;
         screen_off_timeout_min = sot;
 
+        // WiFi power: only On / Power save from the web; Off is display-only
+        if (config_server.hasArg("wifi_power")) {
+            int wp = config_server.arg("wifi_power").toInt();
+            set_wifi_power_setting(wp == WIFI_POWER_SETTING_SAVE ? WIFI_POWER_SETTING_SAVE : WIFI_POWER_SETTING_ON);
+        }
         // Brightness level
         uint8_t bl = (uint8_t)config_server.arg("brightness_lv").toInt();
         if (is_board_v4()) {
@@ -3423,6 +3443,30 @@ void wifi_keepalive() {
     WiFi.reconnect();
 }
 
+uint8_t wifi_power_setting() { return s_wifi_power; }
+
+bool wifi_radio_off() { return s_wifi_radio_off; }
+
+bool wifi_off_allowed() {
+    return Touch_Present() && !nmea0183::enabled() && !n2k_gw_enabled();
+}
+
+void set_wifi_power_setting(uint8_t setting) {
+    if (setting > WIFI_POWER_SETTING_OFF) return;
+    if (setting == WIFI_POWER_SETTING_OFF && !wifi_off_allowed()) return;
+    s_wifi_power = setting;
+    Preferences p;
+    if (p.begin(SETTINGS_NAMESPACE, false)) {
+        p.putUShort("wifi_power", setting);
+        p.end();
+    }
+    // Power save only applies to a router connection; the setup hotspot stays awake.
+    if (!s_wifi_radio_off && WiFi.getMode() == WIFI_STA)
+        WiFi.setSleep(setting == WIFI_POWER_SETTING_SAVE);
+    Serial.printf("[WiFi] Power setting: %s\n",
+                  setting == WIFI_POWER_SETTING_OFF ? "Off" : setting == WIFI_POWER_SETTING_SAVE ? "Power save" : "On");
+}
+
 void setup_network() {
     Serial.begin(115200);
     delay(100);
@@ -3431,6 +3475,20 @@ void setup_network() {
     // format-on-fail, which after a full erase spent ~35 s formatting the
     // empty partition on first boot, with the display stuck.
     // Note: Do not load preferences here; caller should load before UI init when required.
+    if (s_wifi_power == WIFI_POWER_SETTING_OFF) {
+        if (wifi_off_allowed()) {
+            // No hotspot, web server or mDNS: nothing here can reach the network.
+            s_wifi_radio_off = true;
+            WiFi.mode(WIFI_OFF);
+            Serial.println("[WiFi] Off (set on the display's Settings screen)");
+            show_fallback_error_screen_if_needed();
+            scan_sd_assets();
+            return;
+        }
+        // No touch screen to turn it back on, or the data needs WiFi.
+        Serial.println("[WiFi] Off setting ignored: no touch screen or data source needs WiFi");
+        set_wifi_power_setting(WIFI_POWER_SETTING_ON);
+    }
     // WiFi connect or AP fallback
     WiFi.mode(WIFI_STA);
     // If a hostname is configured, set it before connecting so DHCP uses it
@@ -3458,9 +3516,10 @@ void setup_network() {
         }
     }
     if (WiFi.status() == WL_CONNECTED) {
-        // Disable power-save so the radio stays awake between loop() calls.
         s_wifi_sta_ok = true;
-        WiFi.setSleep(false);
+        // Power save: radio sleeps between router beacons. Otherwise keep it
+        // awake between loop() calls for quick page loads and no UDP loss.
+        WiFi.setSleep(s_wifi_power == WIFI_POWER_SETTING_SAVE);
         Serial.printf("\nWiFi connected! Signal %d dBm (-50 good, -70 weak, -80 poor)\n", (int)WiFi.RSSI());
         Serial.print("IP: ");
         Serial.println(WiFi.localIP());

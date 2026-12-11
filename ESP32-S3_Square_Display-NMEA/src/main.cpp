@@ -1366,7 +1366,7 @@ void loop() {
     poll_nmea0183_input();
     wifi_keepalive();
     ais_display_poll();   // save an AIS range changed on the display
-    config_server.handleClient();
+    if (!wifi_radio_off()) config_server.handleClient();
     if (firmware_upgrade_in_progress()) { delay(10); return; }
     poll_wifi_scan();   // collect background WiFi scan results without blocking
     n2k_seen_service(); // persist newly seen fields once they settle
