@@ -152,6 +152,7 @@ static void style_button(lv_obj_t *button, bool primary = false) {
     lv_obj_set_style_border_width(button, 2, 0);
     lv_obj_set_style_radius(button, 8, 0);
     lv_obj_set_style_text_color(button, color(0xF2F5F7), 0);
+    lv_obj_set_style_text_font(button, &inter_24, 0);
     lv_obj_set_style_pad_all(button, 8, 0);
 }
 
@@ -527,11 +528,11 @@ static std::vector<FieldAction> build_setup_fields() {
     switch (cfg.display_type) {
         case DISPLAY_TYPE_GAUGE:
         case DISPLAY_TYPE_GAUGE_NUMBER:
-            add_page("Top gauge · 5-point calibration", PageKind::Calibration, 0, fields);
-            add_page("Top gauge · alarm zones", PageKind::Zones, 0, fields);
+            add_page("Top gauge - 5-point calibration", PageKind::Calibration, 0, fields);
+            add_page("Top gauge - alarm zones", PageKind::Zones, 0, fields);
             if (cfg.show_bottom) {
-                add_page("Bottom gauge · 5-point calibration", PageKind::Calibration, 1, fields);
-                add_page("Bottom gauge · alarm zones", PageKind::Zones, 1, fields);
+                add_page("Bottom gauge - 5-point calibration", PageKind::Calibration, 1, fields);
+                add_page("Bottom gauge - alarm zones", PageKind::Zones, 1, fields);
             }
             for (int gauge = 0; gauge < 2; ++gauge) {
                 char label[40];
@@ -975,7 +976,7 @@ static void render_footer() {
     lv_obj_set_pos(previous, 16, 350);
     style_button(previous);
     lv_obj_t *previous_label = lv_label_create(previous);
-    lv_label_set_text(previous_label, s_subpage ? "‹ Back" : "‹ Previous");
+    lv_label_set_text(previous_label, s_subpage ? "< Back" : "< Previous");
     lv_obj_center(previous_label);
     lv_obj_add_event_cb(previous, [](lv_event_t *) {
         if (s_subpage) {
@@ -991,7 +992,7 @@ static void render_footer() {
     lv_obj_set_pos(next, 246, 350);
     style_button(next, true);
     lv_obj_t *next_label = lv_label_create(next);
-    lv_label_set_text(next_label, s_subpage ? "Done" : "Next  ›");
+    lv_label_set_text(next_label, s_subpage ? "Done" : "Next >");
     lv_obj_center(next_label);
     lv_obj_add_event_cb(next, [](lv_event_t *) {
         if (s_subpage) s_subpage = false;
@@ -1030,15 +1031,15 @@ static void render() {
         char text[64];
         if (s_subpage) {
             if (s_page_kind == PageKind::Calibration)
-                snprintf(text, sizeof(text), "Screen %d · %s gauge calibration", s_screen + 1,
+                snprintf(text, sizeof(text), "Screen %d - %s gauge calibration", s_screen + 1,
                          s_page_gauge == 0 ? "Top" : "Bottom");
             else if (s_page_kind == PageKind::Zones)
-                snprintf(text, sizeof(text), "Screen %d · %s alarm zones", s_screen + 1,
+                snprintf(text, sizeof(text), "Screen %d - %s alarm zones", s_screen + 1,
                          s_page_gauge == 0 ? "Top" : "Bottom");
             else
-                snprintf(text, sizeof(text), "Screen %d · Zone %d", s_screen + 1, s_page_zone);
+                snprintf(text, sizeof(text), "Screen %d - Zone %d", s_screen + 1, s_page_zone);
         } else {
-            snprintf(text, sizeof(text), "Screen %d · %s · %d/4", s_screen + 1,
+            snprintf(text, sizeof(text), "Screen %d - %s - %d/4", s_screen + 1,
                      group_names[s_step], s_step + 1);
         }
         lv_label_set_text(heading, text);
@@ -1048,8 +1049,8 @@ static void render() {
     if (previous && next) {
         lv_obj_t *previous_label = lv_obj_get_child(previous, 0);
         lv_obj_t *next_label = lv_obj_get_child(next, 0);
-        if (previous_label) lv_label_set_text(previous_label, s_subpage ? "‹ Back" : "‹ Previous");
-        if (next_label) lv_label_set_text(next_label, s_subpage ? "Done" : "Next  ›");
+        if (previous_label) lv_label_set_text(previous_label, s_subpage ? "< Back" : "< Previous");
+        if (next_label) lv_label_set_text(next_label, s_subpage ? "Done" : "Next >");
         if (!s_subpage && s_step == 0) lv_obj_add_state(previous, LV_STATE_DISABLED);
         else lv_obj_clear_state(previous, LV_STATE_DISABLED);
         if (!s_subpage && s_step == 3) lv_obj_add_state(next, LV_STATE_DISABLED);
@@ -1108,7 +1109,7 @@ static void return_to_screen(bool saved) {
         g_pending_visual_apply = true;
         refresh_signalk_subscriptions();
     }
-    lv_scr_load_anim(target, LV_SCR_LOAD_ANIM_MOVE_TOP, 300, 0, false);
+    lv_scr_load_anim(target, LV_SCR_LOAD_ANIM_MOVE_BOTTOM, 300, 0, false);
 }
 
 static void save_and_return() {
@@ -1116,7 +1117,7 @@ static void save_and_return() {
                                                    s_draft.gauge_paths, s_draft.labels);
     if (result != ScreenSettingsSave::Saved) {
         lv_label_set_text(lv_obj_get_child(s_editor, 0),
-            result == ScreenSettingsSave::RecoveryFailed ? "Storage recovery failed" : "Save failed · retry Save");
+            result == ScreenSettingsSave::RecoveryFailed ? "Storage recovery failed" : "Save failed - retry Save");
         return;
     }
     return_to_screen(true);
@@ -1266,5 +1267,5 @@ extern "C" void ui_screen_settings_editor_open(int screen_num) {
     s_step = 0;
     s_subpage = false;
     render();
-    lv_scr_load_anim(s_editor, LV_SCR_LOAD_ANIM_MOVE_BOTTOM, 300, 0, false);
+    lv_scr_load_anim(s_editor, LV_SCR_LOAD_ANIM_MOVE_TOP, 300, 0, false);
 }
