@@ -117,6 +117,34 @@ static void show_device_action_confirmation(int action);
 
 static lv_color_t color(uint32_t hex) { return lv_color_hex(hex); }
 
+static lv_color_t swatch_text_color(uint32_t hex) {
+    auto linear = [](uint32_t channel) {
+        const float s = (channel & 0xFF) / 255.0f;
+        return s <= 0.04045f ? s / 12.92f : powf((s + 0.055f) / 1.055f, 2.4f);
+    };
+    const float luminance = 0.2126f * linear(hex >> 16) +
+                            0.7152f * linear(hex >> 8) + 0.0722f * linear(hex);
+    return luminance > 0.179f ? color(0x000000) : color(0xFFFFFF);
+}
+
+static void close_modal() {
+    if (s_modal) lv_obj_del(s_modal);
+    s_modal = nullptr;
+    s_textarea = nullptr;
+    s_keyboard_action = nullptr;
+}
+
+static void create_modal() {
+    s_modal = lv_obj_create(s_editor);
+    lv_obj_set_size(s_modal, 480, 480);
+    lv_obj_set_pos(s_modal, 0, 0);
+    lv_obj_set_style_bg_color(s_modal, color(0x171D24), 0);
+    lv_obj_set_style_bg_opa(s_modal, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_modal, 0, 0);
+    lv_obj_clear_flag(s_modal, LV_OBJ_FLAG_SCROLLABLE);
+    night_mode_raise_editor_overlay();
+}
+
 static void style_button(lv_obj_t *button, bool primary = false) {
     lv_obj_set_style_bg_color(button, color(primary ? 0x174554 : 0x262D36), 0);
     lv_obj_set_style_bg_opa(button, LV_OPA_COVER, 0);
@@ -467,7 +495,6 @@ static std::vector<FieldAction> build_style_fields() {
         case DISPLAY_TYPE_NUMBER:
         case DISPLAY_TYPE_DUAL:
         case DISPLAY_TYPE_QUAD:
-        case DISPLAY_TYPE_GAUGE_NUMBER:
         case DISPLAY_TYPE_COMPASS:
         case DISPLAY_TYPE_GRAPH:
         case DISPLAY_TYPE_POSITION:
@@ -688,26 +715,18 @@ static void on_picker_choice(lv_event_t *event) {
     FieldAction *action = choice->owner;
     if (!action) return;
     if (choice->custom) {
-        lv_obj_del(s_modal);
-        s_modal = nullptr;
+        close_modal();
         open_keyboard(action);
         return;
     }
     apply_choice(*action, *choice);
-    lv_obj_del(s_modal);
-    s_modal = nullptr;
+    close_modal();
     render();
 }
 
 static void open_picker(FieldAction *action) {
     for (Choice &choice : action->choices) choice.owner = action;
-    s_modal = lv_obj_create(s_editor);
-    lv_obj_set_size(s_modal, 480, 480);
-    lv_obj_set_pos(s_modal, 0, 0);
-    lv_obj_set_style_bg_color(s_modal, color(0x171D24), 0);
-    lv_obj_set_style_bg_opa(s_modal, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(s_modal, 0, 0);
-    lv_obj_clear_flag(s_modal, LV_OBJ_FLAG_SCROLLABLE);
+    create_modal();
 
     lv_obj_t *title = lv_label_create(s_modal);
     lv_label_set_text_fmt(title, "%s", action->label.c_str());
@@ -732,6 +751,7 @@ static void open_picker(FieldAction *action) {
         if (choice.is_text && action->color_picker && choice.text.length() == 7) {
             uint32_t hex = strtoul(choice.text.c_str() + 1, nullptr, 16);
             lv_obj_set_style_bg_color(button, color(hex), 0);
+            lv_obj_set_style_text_color(lv_obj_get_child(button, 0), swatch_text_color(hex), 0);
         }
     }
     lv_obj_t *back = lv_btn_create(s_modal);
@@ -742,8 +762,7 @@ static void open_picker(FieldAction *action) {
     lv_label_set_text(back_label, "Back");
     lv_obj_center(back_label);
     lv_obj_add_event_cb(back, [](lv_event_t *) {
-        lv_obj_del(s_modal);
-        s_modal = nullptr;
+        close_modal();
     }, LV_EVENT_CLICKED, nullptr);
 }
 
@@ -784,22 +803,13 @@ static void finish_keyboard(bool save) {
             apply_text(action, input);
         }
     }
-    if (s_modal) lv_obj_del(s_modal);
-    s_modal = nullptr;
-    s_textarea = nullptr;
-    s_keyboard_action = nullptr;
+    close_modal();
     render();
 }
 
 static void open_keyboard(FieldAction *action) {
     s_keyboard_action = action;
-    s_modal = lv_obj_create(s_editor);
-    lv_obj_set_size(s_modal, 480, 480);
-    lv_obj_set_pos(s_modal, 0, 0);
-    lv_obj_set_style_bg_color(s_modal, color(0x171D24), 0);
-    lv_obj_set_style_bg_opa(s_modal, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(s_modal, 0, 0);
-    lv_obj_clear_flag(s_modal, LV_OBJ_FLAG_SCROLLABLE);
+    create_modal();
 
     lv_obj_t *title = lv_label_create(s_modal);
     lv_label_set_text_fmt(title, "%s", action->label.c_str());
@@ -938,15 +948,15 @@ static std::vector<FieldAction> build_zone_fields(int gauge, int zone) {
     std::vector<FieldAction> fields;
     const size_t scalar = gauge * 5 + zone;
     char label[48];
-    snprintf(label, sizeof(label), "Zone %d minimum", zone + 1);
+    snprintf(label, sizeof(label), "Zone %d minimum", zone);
     add_action(label, offsetof(ScreenConfig, min) + scalar * sizeof(float), ValueType::Float, fields);
-    snprintf(label, sizeof(label), "Zone %d maximum", zone + 1);
+    snprintf(label, sizeof(label), "Zone %d maximum", zone);
     add_action(label, offsetof(ScreenConfig, max) + scalar * sizeof(float), ValueType::Float, fields);
-    snprintf(label, sizeof(label), "Zone %d color", zone + 1);
+    snprintf(label, sizeof(label), "Zone %d color", zone);
     add_color(label, offsetof(ScreenConfig, color) + scalar * sizeof(s_draft.config.color[0][0]), fields);
-    snprintf(label, sizeof(label), "Zone %d transparency", zone + 1);
+    snprintf(label, sizeof(label), "Zone %d transparency", zone);
     add_toggle(label, offsetof(ScreenConfig, transparent) + scalar * sizeof(int), fields);
-    snprintf(label, sizeof(label), "Zone %d buzzer alarm", zone + 1);
+    snprintf(label, sizeof(label), "Zone %d buzzer alarm", zone);
     add_toggle(label, offsetof(ScreenConfig, buzzer) + scalar * sizeof(int), fields);
     return fields;
 }
@@ -1026,7 +1036,7 @@ static void render() {
                 snprintf(text, sizeof(text), "Screen %d · %s alarm zones", s_screen + 1,
                          s_page_gauge == 0 ? "Top" : "Bottom");
             else
-                snprintf(text, sizeof(text), "Screen %d · Zone %d", s_screen + 1, s_page_zone + 1);
+                snprintf(text, sizeof(text), "Screen %d · Zone %d", s_screen + 1, s_page_zone);
         } else {
             snprintf(text, sizeof(text), "Screen %d · %s · %d/4", s_screen + 1,
                      group_names[s_step], s_step + 1);
@@ -1113,12 +1123,7 @@ static void save_and_return() {
 }
 
 static void show_discard_dialog() {
-    s_modal = lv_obj_create(s_editor);
-    lv_obj_set_size(s_modal, 480, 480);
-    lv_obj_set_pos(s_modal, 0, 0);
-    lv_obj_set_style_bg_color(s_modal, color(0x171D24), 0);
-    lv_obj_set_style_bg_opa(s_modal, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(s_modal, 0, 0);
+    create_modal();
     lv_obj_t *message = lv_label_create(s_modal);
     lv_label_set_text(message, "Discard all unsaved changes?");
     lv_obj_set_style_text_color(message, color(0xFFFFFF), 0);
@@ -1132,8 +1137,7 @@ static void show_discard_dialog() {
     lv_label_set_text(discard_label, "Discard");
     lv_obj_center(discard_label);
     lv_obj_add_event_cb(discard, [](lv_event_t *) {
-        lv_obj_del(s_modal);
-        s_modal = nullptr;
+        close_modal();
         return_to_screen(false);
     }, LV_EVENT_CLICKED, nullptr);
     lv_obj_t *keep = lv_btn_create(s_modal);
@@ -1144,18 +1148,12 @@ static void show_discard_dialog() {
     lv_label_set_text(keep_label, "Keep editing");
     lv_obj_center(keep_label);
     lv_obj_add_event_cb(keep, [](lv_event_t *) {
-        lv_obj_del(s_modal);
-        s_modal = nullptr;
+        close_modal();
     }, LV_EVENT_CLICKED, nullptr);
 }
 
 static void show_device_action_confirmation(int action) {
-    s_modal = lv_obj_create(s_editor);
-    lv_obj_set_size(s_modal, 480, 480);
-    lv_obj_set_pos(s_modal, 0, 0);
-    lv_obj_set_style_bg_color(s_modal, color(0x171D24), 0);
-    lv_obj_set_style_bg_opa(s_modal, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(s_modal, 0, 0);
+    create_modal();
 
     lv_obj_t *message = lv_label_create(s_modal);
     lv_label_set_text(message, action == 0
@@ -1179,8 +1177,7 @@ static void show_device_action_confirmation(int action) {
             lv_event_get_user_data(event)));
         if (selected_action == 0) attitude_calibrate_level();
         else attitude_clear_calibration();
-        lv_obj_del(s_modal);
-        s_modal = nullptr;
+        close_modal();
         render();
     }, LV_EVENT_CLICKED, reinterpret_cast<void *>(static_cast<intptr_t>(action)));
 
@@ -1192,8 +1189,7 @@ static void show_device_action_confirmation(int action) {
     lv_label_set_text(cancel_label, "Cancel");
     lv_obj_center(cancel_label);
     lv_obj_add_event_cb(cancel, [](lv_event_t *) {
-        lv_obj_del(s_modal);
-        s_modal = nullptr;
+        close_modal();
     }, LV_EVENT_CLICKED, nullptr);
 }
 
@@ -1216,6 +1212,8 @@ static void init_screen() {
     s_editor = lv_obj_create(nullptr);
     lv_obj_set_size(s_editor, 480, 480);
     lv_obj_clear_flag(s_editor, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(s_editor, [](lv_event_t *) { close_modal(); },
+                        LV_EVENT_SCREEN_UNLOADED, nullptr);
     lv_obj_set_style_bg_color(s_editor, color(0x101418), 0);
     lv_obj_set_style_border_width(s_editor, 0, 0);
 
@@ -1248,9 +1246,14 @@ extern "C" bool ui_screen_settings_editor_active(void) {
     return s_editor && lv_scr_act() == s_editor;
 }
 
+extern "C" lv_obj_t *ui_screen_settings_editor_screen(void) {
+    return s_editor;
+}
+
 extern "C" void ui_screen_settings_editor_open(int screen_num) {
     if (screen_num < 1 || screen_num > NUM_SCREENS) return;
     if (!s_editor) init_screen();
+    close_modal();
     s_screen = screen_num - 1;
     memcpy(&s_draft.config, &screen_configs[s_screen], sizeof(ScreenConfig));
     memcpy(&s_original.config, &screen_configs[s_screen], sizeof(ScreenConfig));
@@ -1262,7 +1265,6 @@ extern "C" void ui_screen_settings_editor_open(int screen_num) {
         s_original.labels[slot] = s_draft.labels[slot] = get_custom_label(s_screen, slot);
     s_step = 0;
     s_subpage = false;
-    s_modal = nullptr;
     render();
     lv_scr_load_anim(s_editor, LV_SCR_LOAD_ANIM_MOVE_BOTTOM, 300, 0, false);
 }

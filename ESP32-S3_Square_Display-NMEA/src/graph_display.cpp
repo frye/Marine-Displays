@@ -342,6 +342,15 @@ void graph_display_update(int screen_num, float value, const char* unit, const c
     
     bool has_series_2 = (!isnan(value2));
     bool chart_visible = (graph_charts[screen_num] != NULL && graph_series[screen_num] != NULL);
+
+    auto update_description = [](lv_obj_t *label, const char *text) {
+        if (label && text && strcmp(lv_label_get_text(label), text) != 0)
+            lv_label_set_text(label, text);
+    };
+    if (chart_visible) {
+        update_description(description_labels[screen_num], description);
+        update_description(description_labels_2[screen_num], description2);
+    }
     
     // Check if enough time has passed based on selected time range
     uint8_t time_range = screen_configs[screen_num].graph_time_range;
@@ -367,21 +376,13 @@ void graph_display_update(int screen_num, float value, const char* unit, const c
         if (chart_visible) {
             bool chart_has_s2 = (graph_series_2[screen_num] != NULL && has_series_2);
             
-            // Update description label
-            if (description_labels[screen_num] && description) {
-                lv_label_set_text(description_labels[screen_num], description);
-            }
-            
             // Update unit label
             if (unit_labels[screen_num] && unit) {
                 lv_label_set_text(unit_labels[screen_num], unit);
             }
             
-            // Update second series labels if present
+            // Update second series unit if present
             if (chart_has_s2) {
-                if (description_labels_2[screen_num] && description2) {
-                    lv_label_set_text(description_labels_2[screen_num], description2);
-                }
                 if (unit_labels_2[screen_num] && unit2) {
                     lv_label_set_text(unit_labels_2[screen_num], unit2);
                 }

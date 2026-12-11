@@ -777,6 +777,8 @@ static void update_graph_display_for_screen(int screen_num) {
     if (graph_path_2.length() > 0) {
         get_path_data(graph_path_2, graph_value_2, graph_unit_2, graph_description_2);
     }
+    if (const char *label = get_custom_label(screen_idx, 0); *label) graph_description = label;
+    if (const char *label = get_custom_label(screen_idx, 1); *label) graph_description_2 = label;
     
     // Update graph display (adds new data point)
     graph_display_update(screen_idx, 

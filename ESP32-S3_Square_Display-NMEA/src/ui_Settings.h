@@ -32,6 +32,7 @@ void update_ip_address(void);
 void trigger_buzzer_alert(void);
 bool buzzer_busy(void);      // true while a beep pattern is playing
 void night_mode_init_overlays(void);
+void night_mode_raise_editor_overlay(void);
 void set_brightness_level(uint8_t level);
 void brightness_nvs_flush(void);
 void brightness_set_full(void);
