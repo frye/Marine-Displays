@@ -6,7 +6,7 @@ Plug your display into a computer with a USB-C data cable, open the link above i
 
 **Already installed?** Open your display's **Firmware Update** page and use **Check for updates**. It shows the latest stable and beta versions and installs them over WiFi, using your phone or computer's internet connection.
 
-Before a WiFi firmware upload starts, the display shows "Firmware upgrade in progress..." and "Please wait" on two lines. Normal screen updates pause until the device restarts. A failed or cancelled upload restores the previous screen.
+Before a WiFi firmware upload starts, the display shows "Firmware upgrade in progress..." and "Please wait" on two lines for about three seconds. LCD displays then turn their backlight off while the new firmware is written, because the picture can't be held steady during flashing. The display restarts when the update finishes. A failed or cancelled upload restores the previous screen.
 
 **[Help and setup guide →](https://boatingwiththebaileys.github.io/Marine-Displays/help.html)**: setting up screens (including the Wind screen), Signal K paths, gauges and alarms, SD cards, icons and backgrounds, updating, and troubleshooting.
 

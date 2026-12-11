@@ -843,7 +843,10 @@ static void handle_save_screens() {
 
 // ─── OTA firmware update ────────────────────────────────────────────────────
 
-static OtaDisplay ota_display([] { LVGL_Lock(-1); }, LVGL_Unlock);
+LV_FONT_DECLARE(inter_16);
+LV_FONT_DECLARE(inter_48);
+static OtaDisplay ota_display({&inter_16, &inter_48, lv_color_white(), lv_color_black(), 26},
+                              [] { LVGL_Lock(-1); }, LVGL_Unlock);
 static bool ota_display_ready = false;
 
 bool firmware_upgrade_in_progress() { return ota_display.busy(); }

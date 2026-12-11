@@ -21,6 +21,7 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 
 async function manual(ready) {
   let release, uploads = 0, alerts = 0;
+  const holds = [];
   const button = { disabled: false };
   const form = { querySelector: () => button, submit: () => uploads++ };
   const context = vm.createContext({
@@ -29,7 +30,8 @@ async function manual(ready) {
       assert.equal(options.method, 'POST');
       return new Promise(resolve => { release = resolve; });
     },
-    alert: () => alerts++
+    alert: () => alerts++,
+    setTimeout: (resume, ms) => { holds.push(ms); resume(); }
   });
   vm.runInContext(script, context);
   let prevented = false;
@@ -42,6 +44,7 @@ async function manual(ready) {
   await tick();
   assert.equal(uploads, ready ? 1 : 0);
   assert.equal(alerts, ready ? 0 : 1);
+  assert.deepEqual(holds, ready ? [3000] : [], 'message stays up before the display goes dark');
   assert.equal(button.disabled, ready);
 }
 
@@ -72,6 +75,7 @@ async function automatic(ready) {
       assert.equal(url, '/update/prepare');
       return new Promise(resolve => { release = resolve; });
     },
+    setTimeout: resume => resume(),
     FormData: class { append() {} },
     XMLHttpRequest: class {
       constructor() { this.upload = {}; }

@@ -5,13 +5,23 @@
 static int lock_depth;
 static void lock() { assert(lock_depth++ == 0); }
 static void unlock() { assert(--lock_depth == 0); }
+static std::vector<bool> backlight;
+static void set_backlight(bool on) { backlight.push_back(on); }
+
+static lv_font_t label_font, value_font;
+static const OtaDisplay::Style style{&label_font, &value_font, 7, 9, 24};
 
 int main() {
-    OtaDisplay display(lock, unlock);
+    OtaDisplay display(style, lock, unlock);
     assert(display.begin());
     assert(display.busy());
     assert(active_screen != &original_screen);
-    assert(active_screen->child->text == "Firmware upgrade in progress...\nPlease wait");
+    auto& lines = active_screen->children;
+    assert(lines.size() == 2);
+    assert(lines[0]->text == "Firmware upgrade in progress...");
+    assert(lines[0]->font == &label_font && lines[0]->color == 9 && lines[0]->y == -24);
+    assert(lines[1]->text == "Please wait");
+    assert(lines[1]->font == &value_font && lines[1]->color == 9 && lines[1]->y == 24);
     assert(top_layer.hidden);
     assert(!timers_enabled);
     assert((calls == std::vector<std::string>{"load", "flush", "pause"}));
@@ -52,5 +62,18 @@ int main() {
     fail_allocation = false;
     assert(display.begin()); // Retry after failure.
     display.finish();
+
+    // Backlit panels go dark before flashing and light up again if it fails.
+    OtaDisplay lit(style, nullptr, nullptr, set_backlight);
+    lit.blank();
+    assert(backlight.empty()); // Nothing to blank without the upgrade screen.
+    assert(lit.begin());
+    lit.blank();
+    lit.blank();
+    assert((backlight == std::vector<bool>{false}));
+    lit.finish();
+    assert((backlight == std::vector<bool>{false, true}));
+    lit.finish();
+    assert(backlight.size() == 2);
     std::cout << "OTA display lifecycle tests passed\n";
 }
