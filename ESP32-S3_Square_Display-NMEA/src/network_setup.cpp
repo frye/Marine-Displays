@@ -247,7 +247,7 @@ uint16_t wifi_wait_sec = WIFI_WAIT_DEFAULT;
 // Own ship MMSI for AIS self-filtering (0 = disabled)
 String saved_own_mmsi = "";
 // 10 SignalK paths: [screen][gauge] => idx = s*2+g
-String signalk_paths[NUM_SCREENS * 2];
+static String signalk_paths[NUM_SCREENS * 2];
 
 // Custom display labels — up to 4 per screen, stored in /config/screen_labels.txt.
 // Slot mapping per screen (index = screen_idx * 4 + slot):
@@ -3742,22 +3742,37 @@ uint16_t get_signalk_server_port() {
 }
 
 
+static bool lock_gauge_paths() {
+    if (sensor_mutex != NULL && xSemaphoreTake(sensor_mutex, portMAX_DELAY)) return true;
+    Serial.println("[CONFIG] Could not lock gauge paths");
+    return false;
+}
+
 String get_signalk_path_by_index(int idx) {
-    if (idx < 0 || idx >= NUM_SCREENS * 2) return "";
-    if (sensor_mutex != NULL && xSemaphoreTake(sensor_mutex, pdMS_TO_TICKS(50))) {
-        String path = signalk_paths[idx];
-        xSemaphoreGive(sensor_mutex);
-        return path;
+    if (idx < 0 || idx >= NUM_SCREENS * 2 || !lock_gauge_paths()) return "";
+    String path = signalk_paths[idx];
+    xSemaphoreGive(sensor_mutex);
+    return path;
+}
+
+int find_gauge_path_index(const String& path) {
+    if (path.length() == 0 || !lock_gauge_paths()) return -1;
+
+    int index = -1;
+    for (int i = 0; i < NUM_SCREENS * 2; ++i) {
+        if (signalk_paths[i] == path) {
+            index = i;
+            break;
+        }
     }
-    return "";
+    xSemaphoreGive(sensor_mutex);
+    return index;
 }
 
 void set_signalk_path_by_index(int idx, const String& path) {
-    if (idx >= 0 && idx < NUM_SCREENS * 2 &&
-        sensor_mutex != NULL && xSemaphoreTake(sensor_mutex, pdMS_TO_TICKS(50))) {
-        signalk_paths[idx] = path;
-        xSemaphoreGive(sensor_mutex);
-    }
+    if (idx < 0 || idx >= NUM_SCREENS * 2 || !lock_gauge_paths()) return;
+    signalk_paths[idx] = path;
+    xSemaphoreGive(sensor_mutex);
 }
 
 std::vector<String> get_screen_background_assets() {

@@ -75,6 +75,7 @@ uint16_t get_signalk_server_port();
 
 // Get/set configured Signal K path by index (0-9)
 String get_signalk_path_by_index(int index);
+int find_gauge_path_index(const String& path);
 void set_signalk_path_by_index(int index, const String& path);
 std::vector<String> get_screen_background_assets();
 std::vector<String> get_screen_icon_assets();
