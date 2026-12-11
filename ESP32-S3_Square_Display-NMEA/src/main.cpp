@@ -1272,6 +1272,9 @@ void setup() {
 
 
     
+    // Path accessors use this mutex while loading persisted configuration.
+    init_sensor_mutex();
+
     // Load persisted preferences BEFORE initializing the UI so dynamic image paths
     // are available during screen construction.
     load_preferences();
@@ -1325,9 +1328,6 @@ void setup() {
     if (auto_scroll_sec > 0) {
         set_auto_scroll_interval(auto_scroll_sec);
     }
-    
-    // Initialize sensor mutex for thread-safe access
-    init_sensor_mutex();
     
     // Enable WiFi with optimizations
     Serial.println("Starting WiFi setup...");

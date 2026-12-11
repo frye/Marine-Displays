@@ -606,7 +606,7 @@ void save_preferences(bool skip_screen_blobs = false) {
         preferences.putUShort("screen_off_tmout", screen_off_timeout_min);
         for (int i = 0; i < NUM_SCREENS * 2; ++i) {
             String key = String("skpath_") + i;
-            preferences.putString(key.c_str(), signalk_paths[i]);
+            preferences.putString(key.c_str(), get_signalk_path_by_index(i));
         }
         preferences.end();
     }
@@ -672,7 +672,7 @@ void save_preferences(bool skip_screen_blobs = false) {
                 bst.println(saved_password);
                 bst.println(saved_signalk_ip);
                 bst.println(String(saved_signalk_port));
-                for (int i = 0; i < NUM_SCREENS * 2; ++i) bst.println(signalk_paths[i]);
+                for (int i = 0; i < NUM_SCREENS * 2; ++i) bst.println(get_signalk_path_by_index(i));
                 bst.flush();
                 bst.close();
                 Serial.println("[NVS REPAIR] Wrote /config/nvs_backup_settings.txt");
@@ -714,7 +714,7 @@ void save_preferences(bool skip_screen_blobs = false) {
                     preferences.putUShort("screen_off_tmout", screen_off_timeout_min);
                     for (int i = 0; i < NUM_SCREENS * 2; ++i) {
                         String key = String("skpath_") + i;
-                        preferences.putString(key.c_str(), signalk_paths[i]);
+                        preferences.putString(key.c_str(), get_signalk_path_by_index(i));
                     }
                     preferences.end();
                 }
@@ -781,7 +781,7 @@ void save_preferences(bool skip_screen_blobs = false) {
         File spf = SD_MMC.open("/config/signalk_paths.txt", FILE_WRITE);
         if (spf) {
             for (int i = 0; i < NUM_SCREENS * 2; ++i) {
-                spf.println(signalk_paths[i]);
+                spf.println(get_signalk_path_by_index(i));
             }
             spf.flush();
             spf.close();
@@ -826,7 +826,7 @@ void load_preferences() {
         for (int i = 0; i < NUM_SCREENS * 2; ++i) {
             String key = String("skpath_") + i;
             has_saved_path[i] = preferences.isKey(key.c_str());
-            signalk_paths[i] = preferences.getString(key.c_str(), "");
+            set_signalk_path_by_index(i, preferences.getString(key.c_str(), ""));
         }
         preferences.end();
     }
@@ -841,7 +841,7 @@ void load_preferences() {
                     String line = spf.readStringUntil('\n');
                     line.trim();
                     if (!has_saved_path[idx] && line.length() > 0) {
-                        signalk_paths[idx] = line;
+                        set_signalk_path_by_index(idx, line);
                         Serial.printf("[SD LOAD] Restored signalk_paths[%d] = '%s' from SD\n", idx, line.c_str());
                     }
                     idx++;
@@ -1799,7 +1799,7 @@ void handle_gauges_screen() {
         html += "<b>" + String(g == 0 ? "Top Gauge" : "Bottom Gauge") + "</b>";
         flushHtml();
         html += "<div style='margin-bottom:8px;'><label>NMEA 2000 Field: ";
-        n2k_select(html, "skpath_" + String(s) + "_" + String(g), signalk_paths[idx]);
+        n2k_select(html, "skpath_" + String(s) + "_" + String(g), get_signalk_path_by_index(idx));
         html += "</label></div>";
         // Calibration points
         html += "<table class='table'><tr><th>Point</th><th>Angle</th><th>Value</th><th>Test</th></tr>";
@@ -2069,7 +2069,7 @@ void handle_save_gauges() {
                 // Save SignalK path
                 String skpathKey = "skpath_" + String(s) + "_" + String(g);
                 if (config_server.hasArg(skpathKey)) {
-                    signalk_paths[idx] = config_server.arg(skpathKey);
+                    set_signalk_path_by_index(idx, config_server.arg(skpathKey));
                 }
                 // Save icon selection
                 String iconKey = "icon_" + String(s) + "_" + String(g);
@@ -2622,7 +2622,7 @@ void handle_save_gauges() {
             }
             if (spf) {
                 for (int i = 0; i < NUM_SCREENS * 2; ++i) {
-                    spf.println(signalk_paths[i]);
+                    spf.println(get_signalk_path_by_index(i));
                 }
                 spf.flush();
                 spf.close();
@@ -2840,7 +2840,7 @@ ScreenSettingsSave save_screen_settings_draft(int s, const ScreenConfig &config,
     if (result != ScreenSettingsSave::Saved) return result;
     screen_configs[s] = config;
     memcpy(gauge_cal[s], config.cal, sizeof(config.cal));
-    for (int i = 0; i < 2; ++i) signalk_paths[s * 2 + i] = paths[i];
+    for (int i = 0; i < 2; ++i) set_signalk_path_by_index(s * 2 + i, paths[i]);
     for (int i = 0; i < 4; ++i) g_custom_labels[s * 4 + i] = labels[i];
     return result;
 }
@@ -3743,12 +3743,21 @@ uint16_t get_signalk_server_port() {
 
 
 String get_signalk_path_by_index(int idx) {
-    if (idx >= 0 && idx < NUM_SCREENS * 2) return signalk_paths[idx];
+    if (idx < 0 || idx >= NUM_SCREENS * 2) return "";
+    if (sensor_mutex != NULL && xSemaphoreTake(sensor_mutex, pdMS_TO_TICKS(50))) {
+        String path = signalk_paths[idx];
+        xSemaphoreGive(sensor_mutex);
+        return path;
+    }
     return "";
 }
 
 void set_signalk_path_by_index(int idx, const String& path) {
-    if (idx >= 0 && idx < NUM_SCREENS * 2) signalk_paths[idx] = path;
+    if (idx >= 0 && idx < NUM_SCREENS * 2 &&
+        sensor_mutex != NULL && xSemaphoreTake(sensor_mutex, pdMS_TO_TICKS(50))) {
+        signalk_paths[idx] = path;
+        xSemaphoreGive(sensor_mutex);
+    }
 }
 
 std::vector<String> get_screen_background_assets() {
@@ -3774,8 +3783,8 @@ std::vector<String> get_signalk_paths_for_screen(int s) {
     };
 
     // Gauge paths (top = s*2, bottom = s*2+1)
-    add(signalk_paths[s * 2].c_str());
-    add(signalk_paths[s * 2 + 1].c_str());
+    add(get_signalk_path_by_index(s * 2).c_str());
+    add(get_signalk_path_by_index(s * 2 + 1).c_str());
 
     switch (screen_configs[s].display_type) {
         case DISPLAY_TYPE_GAUGE:
@@ -3827,7 +3836,7 @@ std::vector<String> get_all_signalk_paths() {
     
     // Add gauge paths
     for (int i = 0; i < NUM_SCREENS * 2; i++) {
-        String path = signalk_paths[i];
+        String path = get_signalk_path_by_index(i);
         if (path.length() > 0 && unique_paths.find(path) == unique_paths.end()) {
             unique_paths.insert(path);
             all_paths.push_back(path);
