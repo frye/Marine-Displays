@@ -6,12 +6,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <limits>
 #include <math.h>
 #include <vector>
 
 #include "ais_range_presets.h"
 #include "attitude_display.h"
 #include "network_setup.h"
+#include "nmea2000_config.h"
 #include "screen_config_c_api.h"
 #include "signalk_config.h"
 #include "ui.h"
@@ -20,7 +22,6 @@
 extern GaugeCalibrationPoint (*gauge_cal)[2][5];
 extern volatile bool g_pending_visual_apply;
 extern volatile bool g_screens_need_apply[5];
-extern bool save_screen_config_now(int screen);
 extern bool apply_screen_visuals_for_one(int screen);
 
 namespace {
@@ -216,13 +217,13 @@ static void apply_text(FieldAction &action, const String &value) {
     }
 }
 
-static String field_value(const FieldAction &action) {
+static String field_value(const FieldAction &action, int precision = 3) {
     if (action.type == ValueType::String || action.type == ValueType::GaugePath ||
         action.type == ValueType::CustomLabel)
         return read_string(action);
     if (action.type == ValueType::Float) {
         char buffer[24];
-        snprintf(buffer, sizeof(buffer), "%.3g", read_float(action));
+        snprintf(buffer, sizeof(buffer), "%.*g", precision, read_float(action));
         return String(buffer);
     }
     return String(read_integer(action));
@@ -544,22 +545,15 @@ static std::vector<FieldAction> build_setup_fields() {
 }
 
 static void add_shared_data_options(FieldAction &action) {
-    static const char *paths[] = {
-        "navigation.position", "navigation.datetime", "navigation.headingTrue",
-        "navigation.headingMagnetic", "navigation.courseOverGroundTrue",
-        "navigation.speedOverGround", "navigation.speedThroughWater",
-        "navigation.depth.belowTransducer", "navigation.depth.belowKeel",
-        "navigation.depth.surfaceToTransducer", "navigation.speedThroughWater",
-        "environment.wind.speedApparent", "environment.wind.angleApparent",
-        "environment.wind.speedTrue", "environment.wind.directionTrue",
-        "propulsion.0.revolutions", "propulsion.0.temperature",
-        "propulsion.0.oilPressure", "propulsion.0.fuel.level",
-        "propulsion.0.exhaustTemperature", "electrical.batteries.0.voltage"
-    };
     add_text_choice(action, "None", "");
-    std::vector<String> configured = get_signalk_paths_for_screen(s_screen);
-    for (const String &path : configured) add_text_choice(action, path, path);
-    for (const char *path : paths) add_text_choice(action, path, path);
+    if (s_draft.config.display_type == DISPLAY_TYPE_ANCHOR) {
+        add_text_choice(action, "Water Depth", String(N2K_WATER_DEPTH));
+        add_text_choice(action, "Depth Below Keel", String(N2K_DEPTH_BELOW_KEEL));
+        add_text_choice(action, "Depth Offset", String(N2K_DEPTH_OFFSET));
+        return;
+    }
+    for (const auto &option : get_screen_data_sources())
+        add_text_choice(action, option.second, String(option.first));
 }
 
 static void configure_picker_options(FieldAction &action) {
@@ -593,7 +587,12 @@ static void configure_picker_options(FieldAction &action) {
                    action.offset == offsetof(ScreenConfig, graph_path_2)) {
             add_shared_data_options(action);
             String current = field_value(action);
-            if (current.length()) add_text_choice(action, current, current);
+            if (current.length() && current != "0") {
+                bool listed = false;
+                for (const Choice &choice : action.choices) listed |= choice.text == current;
+                if (!listed) add_text_choice(action, current, current);
+            }
+            if (s_draft.config.display_type == DISPLAY_TYPE_ANCHOR) return;
         } else {
             const size_t icon_start = offsetof(ScreenConfig, icon_paths);
             if (action.offset >= icon_start &&
@@ -818,10 +817,9 @@ static void open_keyboard(FieldAction *action) {
     if (action->type == ValueType::String || action->type == ValueType::GaugePath ||
         action->type == ValueType::CustomLabel) {
         lv_textarea_set_text(s_textarea, read_string(*action).c_str());
-    } else if (action->type == ValueType::Float) {
-        lv_textarea_set_text(s_textarea, field_value(*action).c_str());
     } else {
-        lv_textarea_set_text(s_textarea, field_value(*action).c_str());
+        lv_textarea_set_text(s_textarea,
+            field_value(*action, std::numeric_limits<float>::max_digits10).c_str());
     }
     lv_textarea_set_one_line(s_textarea, true);
 
@@ -868,7 +866,16 @@ static void add_row(FieldAction &action) {
             for (const Choice &choice : action.choices)
                 if (!choice.is_text && choice.number == current) { value = choice.label; break; }
         }
-    } else value = field_value(action);
+    } else {
+        value = field_value(action);
+        if (action.path_picker &&
+            (action.type == ValueType::GaugePath ||
+             (is_path_config_offset(action.offset) && action.offset != offsetof(ScreenConfig, background_path)))) {
+            const auto field = n2k_field_from_stored(value);
+            if (field != N2K_NONE) value = n2k_field_label(field);
+            else if (!value.length() || value == "0") value = "None";
+        }
+    }
 
     lv_obj_t *button = lv_btn_create(s_content);
     lv_obj_set_size(button, 448, 72);
@@ -899,7 +906,6 @@ static void make_actions(const std::vector<FieldAction> &fields) {
     s_actions.reserve(96);
     for (const FieldAction &field : fields) s_actions.push_back(field);
     for (FieldAction &action : s_actions) {
-        if (action.choices.empty()) configure_picker_options(action);
         for (Choice &choice : action.choices) choice.owner = &action;
     }
 }
@@ -1096,28 +1102,11 @@ static void return_to_screen(bool saved) {
 }
 
 static void save_and_return() {
-    if (!save_custom_labels_for_screen(s_screen, s_draft.labels)) {
-        lv_label_set_text(lv_obj_get_child(s_editor, 0), "Could not save labels · retry");
-        return;
-    }
-    screen_configs[s_screen] = s_draft.config;
-    for (int gauge = 0; gauge < 2; ++gauge) {
-        for (int point = 0; point < 5; ++point) {
-            gauge_cal[s_screen][gauge][point] = s_draft.config.cal[gauge][point];
-        }
-    }
-    set_signalk_path_by_index(s_screen * 2, s_draft.gauge_paths[0]);
-    set_signalk_path_by_index(s_screen * 2 + 1, s_draft.gauge_paths[1]);
-    if (!save_screen_config_now(s_screen)) {
-        screen_configs[s_screen] = s_original.config;
-        for (int gauge = 0; gauge < 2; ++gauge)
-            for (int point = 0; point < 5; ++point)
-                gauge_cal[s_screen][gauge][point] = s_original.config.cal[gauge][point];
-        set_signalk_path_by_index(s_screen * 2, s_original.gauge_paths[0]);
-        set_signalk_path_by_index(s_screen * 2 + 1, s_original.gauge_paths[1]);
-        save_custom_labels_for_screen(s_screen, s_original.labels);
-        // Keep the draft open so the user can retry after storage is available.
-        lv_label_set_text(lv_obj_get_child(s_editor, 0), "Save failed · retry Save");
+    const auto result = save_screen_settings_draft(s_screen, s_draft.config,
+                                                   s_draft.gauge_paths, s_draft.labels);
+    if (result != ScreenSettingsSave::Saved) {
+        lv_label_set_text(lv_obj_get_child(s_editor, 0),
+            result == ScreenSettingsSave::RecoveryFailed ? "Storage recovery failed" : "Save failed · retry Save");
         return;
     }
     return_to_screen(true);
@@ -1253,6 +1242,10 @@ static void init_screen() {
 
 extern "C" void ui_screen_settings_editor_init(void) {
     if (!s_editor) init_screen();
+}
+
+extern "C" bool ui_screen_settings_editor_active(void) {
+    return s_editor && lv_scr_act() == s_editor;
 }
 
 extern "C" void ui_screen_settings_editor_open(int screen_num) {

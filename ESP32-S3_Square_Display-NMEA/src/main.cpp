@@ -15,6 +15,7 @@ bool test_mode = false;
 #include "SD_Card.h"
 #include "ui.h"
 #include "ui_Settings.h"
+#include "per_screen_settings_editor.h"
 #include "signalk_config.h"
 #include "nmea2000_config.h"
 #include "nmea0183_input.h"
@@ -140,7 +141,7 @@ void set_auto_scroll_interval(uint16_t sec) {
         // Create a timer that only advances screens when Settings is NOT active
         auto_scroll_timer = lv_timer_create([](lv_timer_t *t){ (void)t;
             // Do not auto-advance when the Settings screen is open
-            if (lv_scr_act() == ui_Settings) return;
+            if (lv_scr_act() == ui_Settings || ui_screen_settings_editor_active()) return;
             ui_next_screen();
         }, (uint32_t)sec * 1000, NULL);
     }
