@@ -247,7 +247,7 @@ uint16_t wifi_wait_sec = WIFI_WAIT_DEFAULT;
 // Own ship MMSI for AIS self-filtering (0 = disabled)
 String saved_own_mmsi = "";
 // 10 SignalK paths: [screen][gauge] => idx = s*2+g
-String signalk_paths[NUM_SCREENS * 2];
+static String signalk_paths[NUM_SCREENS * 2];
 
 // Custom display labels — up to 4 per screen, stored in /config/screen_labels.txt.
 // Slot mapping per screen (index = screen_idx * 4 + slot):
@@ -256,6 +256,7 @@ String signalk_paths[NUM_SCREENS * 2];
 //   slot 2 — tertiary:  Quad-BL
 //   slot 3 — quaternary:Quad-BR
 String g_custom_labels[NUM_SCREENS * 4];
+static bool save_custom_labels_nvs();
 
 // Returns the custom label for a given screen/slot, or "" if none set.
 const char* get_custom_label(int screen_idx, int slot) {
@@ -268,26 +269,32 @@ const char* get_custom_label(int screen_idx, int slot) {
 // One key per screen ("s0".."s4"), the 4 slots joined by \x1f.
 static const char* LABELS_NAMESPACE = "labels";
 
-static void save_custom_labels_nvs() {
+static bool save_custom_labels_nvs() {
     Preferences p;
-    if (!p.begin(LABELS_NAMESPACE, false)) return;
+    if (!p.begin(LABELS_NAMESPACE, false)) return false;
+    bool ok = true;
     for (int s = 0; s < NUM_SCREENS; ++s) {
         String v;
         for (int slot = 0; slot < 4; ++slot) {
             if (slot) v += '\x1f';
             v += g_custom_labels[s * 4 + slot];
         }
-        p.putString((String("s") + s).c_str(), v);
+        if (p.putString((String("s") + s).c_str(), v) == 0) ok = false;
     }
     p.end();
+    return ok;
 }
 
-// Returns false if labels have never been saved to NVS.
-static bool load_custom_labels_nvs() {
+// Return the screens with NVS labels so older SD-only labels can still load.
+static unsigned load_custom_labels_nvs() {
     Preferences p;
-    if (!p.begin(LABELS_NAMESPACE, true)) return false;  // never saved yet
+    if (!p.begin(LABELS_NAMESPACE, true)) return 0;
+    unsigned loaded = 0;
     for (int s = 0; s < NUM_SCREENS; ++s) {
-        String v = p.getString((String("s") + s).c_str(), "");
+        const String key = String("s") + s;
+        if (!p.isKey(key.c_str())) continue;
+        loaded |= 1u << s;
+        String v = p.getString(key.c_str(), "");
         int start = 0;
         for (int slot = 0; slot < 4; ++slot) {
             int end = v.indexOf('\x1f', start);
@@ -297,7 +304,7 @@ static bool load_custom_labels_nvs() {
         }
     }
     p.end();
-    return true;
+    return loaded;
 }
 
 // Escape text for a single-quoted HTML attribute value.
@@ -434,6 +441,20 @@ static String n2k_dropdown_label(N2kField f) {
     }
     label += supported ? " (NMEA0183)" : " (unavailable via NMEA0183)";
     return label;
+}
+
+static bool is_extra_screen_field(N2kField f) {
+    return n2k_field_seen(f) && !n2k_in_all_fields(f) && strcmp(n2k_field_label(f), "None") != 0;
+}
+
+std::vector<std::pair<int, String>> get_screen_data_sources() {
+    std::vector<std::pair<int, String>> options;
+    for (N2kField f : n2k_all_fields) options.emplace_back(f, n2k_dropdown_label(f));
+    for (int i = 1; i < N2K_FIELD_COUNT; ++i) {
+        const auto f = static_cast<N2kField>(i);
+        if (is_extra_screen_field(f)) options.emplace_back(f, n2k_dropdown_label(f));
+    }
+    return options;
 }
 
 // One [id,"label"] entry of the JS N2K_F array.
@@ -589,7 +610,7 @@ void save_preferences(bool skip_screen_blobs = false) {
         preferences.putUShort("screen_off_tmout", screen_off_timeout_min);
         for (int i = 0; i < NUM_SCREENS * 2; ++i) {
             String key = String("skpath_") + i;
-            preferences.putString(key.c_str(), signalk_paths[i]);
+            preferences.putString(key.c_str(), get_signalk_path_by_index(i));
         }
         preferences.end();
     }
@@ -655,7 +676,7 @@ void save_preferences(bool skip_screen_blobs = false) {
                 bst.println(saved_password);
                 bst.println(saved_signalk_ip);
                 bst.println(String(saved_signalk_port));
-                for (int i = 0; i < NUM_SCREENS * 2; ++i) bst.println(signalk_paths[i]);
+                for (int i = 0; i < NUM_SCREENS * 2; ++i) bst.println(get_signalk_path_by_index(i));
                 bst.flush();
                 bst.close();
                 Serial.println("[NVS REPAIR] Wrote /config/nvs_backup_settings.txt");
@@ -697,7 +718,7 @@ void save_preferences(bool skip_screen_blobs = false) {
                     preferences.putUShort("screen_off_tmout", screen_off_timeout_min);
                     for (int i = 0; i < NUM_SCREENS * 2; ++i) {
                         String key = String("skpath_") + i;
-                        preferences.putString(key.c_str(), signalk_paths[i]);
+                        preferences.putString(key.c_str(), get_signalk_path_by_index(i));
                     }
                     preferences.end();
                 }
@@ -764,7 +785,7 @@ void save_preferences(bool skip_screen_blobs = false) {
         File spf = SD_MMC.open("/config/signalk_paths.txt", FILE_WRITE);
         if (spf) {
             for (int i = 0; i < NUM_SCREENS * 2; ++i) {
-                spf.println(signalk_paths[i]);
+                spf.println(get_signalk_path_by_index(i));
             }
             spf.flush();
             spf.close();
@@ -777,6 +798,7 @@ void save_preferences(bool skip_screen_blobs = false) {
 // Load preferences and screen configs from NVS or SD fallback
 void load_preferences() {
     // Load settings (WiFi, Signalk) from SETTINGS_NAMESPACE
+    bool has_saved_path[NUM_SCREENS * 2] = {};
     preferences.end();
     if (preferences.begin(SETTINGS_NAMESPACE, true)) {
         saved_ssid = preferences.getString("ssid", "");
@@ -809,7 +831,8 @@ void load_preferences() {
             Serial.printf("[DEVICE SAVE] buzzer_mode=%d buzzer_cooldown_sec=%u first_run_buzzer=%d\n", buzzer_mode, buzzer_cooldown_sec, (int)first_run_buzzer);
         for (int i = 0; i < NUM_SCREENS * 2; ++i) {
             String key = String("skpath_") + i;
-            signalk_paths[i] = preferences.getString(key.c_str(), "");
+            has_saved_path[i] = preferences.isKey(key.c_str());
+            set_signalk_path_by_index(i, preferences.getString(key.c_str(), ""));
         }
         preferences.end();
     }
@@ -823,8 +846,8 @@ void load_preferences() {
                 while (spf.available() && idx < NUM_SCREENS * 2) {
                     String line = spf.readStringUntil('\n');
                     line.trim();
-                    if (signalk_paths[idx].length() == 0 && line.length() > 0) {
-                        signalk_paths[idx] = line;
+                    if (!has_saved_path[idx] && line.length() > 0) {
+                        set_signalk_path_by_index(idx, line);
                         Serial.printf("[SD LOAD] Restored signalk_paths[%d] = '%s' from SD\n", idx, line.c_str());
                     }
                     idx++;
@@ -835,7 +858,8 @@ void load_preferences() {
     }
     // Load custom display labels from NVS. Displays set up before labels were
     // kept in NVS only have the SD copy, so fall back to that.
-    if (!load_custom_labels_nvs()) {
+    const unsigned labels_in_nvs = load_custom_labels_nvs();
+    if (labels_in_nvs != (1u << NUM_SCREENS) - 1) {
         const char *lblpath = "/config/screen_labels.txt";
         if (SD_MMC.exists(lblpath)) {
             File lf = SD_MMC.open(lblpath, FILE_READ);
@@ -844,7 +868,7 @@ void load_preferences() {
                 while (lf.available() && idx < NUM_SCREENS * 4) {
                     String line = lf.readStringUntil('\n');
                     line.trim();
-                    g_custom_labels[idx] = line;
+                    if (!(labels_in_nvs & (1u << (idx / 4)))) g_custom_labels[idx] = line;
                     idx++;
                 }
                 lf.close();
@@ -934,8 +958,10 @@ void load_preferences() {
     bool restored_from_sd = false;
 
     // Try batch file first (written by current firmware)
-    if (SD_MMC.exists("/config/screens.bin")) {
-        File f = SD_MMC.open("/config/screens.bin", FILE_READ);
+    const char *screen_file = SD_MMC.exists("/config/screens.bin")
+        ? "/config/screens.bin" : "/config/screens.bin.bak";
+    if (SD_MMC.exists(screen_file)) {
+        File f = SD_MMC.open(screen_file, FILE_READ);
         if (f) {
             size_t total = sizeof(ScreenConfig) * NUM_SCREENS;
             if (f.size() != total) {
@@ -1151,7 +1177,7 @@ void handle_gauges_page() {
         // Anything detected that the fixed list lacks (a new enum nobody added to it)
         for (int i = 1; i < (int)N2K_FIELD_COUNT; ++i) {
             N2kField f = (N2kField)i;
-            if (n2k_field_seen(f) && !n2k_in_all_fields(f) && strcmp(n2k_field_label(f), "None") != 0)
+            if (is_extra_screen_field(f))
                 n2k_append_opt(html, f, firstOpt);
         }
     }
@@ -1779,7 +1805,7 @@ void handle_gauges_screen() {
         html += "<b>" + String(g == 0 ? "Top Gauge" : "Bottom Gauge") + "</b>";
         flushHtml();
         html += "<div style='margin-bottom:8px;'><label>NMEA 2000 Field: ";
-        n2k_select(html, "skpath_" + String(s) + "_" + String(g), signalk_paths[idx]);
+        n2k_select(html, "skpath_" + String(s) + "_" + String(g), get_signalk_path_by_index(idx));
         html += "</label></div>";
         // Calibration points
         html += "<table class='table'><tr><th>Point</th><th>Angle</th><th>Value</th><th>Test</th></tr>";
@@ -2049,7 +2075,7 @@ void handle_save_gauges() {
                 // Save SignalK path
                 String skpathKey = "skpath_" + String(s) + "_" + String(g);
                 if (config_server.hasArg(skpathKey)) {
-                    signalk_paths[idx] = config_server.arg(skpathKey);
+                    set_signalk_path_by_index(idx, config_server.arg(skpathKey));
                 }
                 // Save icon selection
                 String iconKey = "icon_" + String(s) + "_" + String(g);
@@ -2602,7 +2628,7 @@ void handle_save_gauges() {
             }
             if (spf) {
                 for (int i = 0; i < NUM_SCREENS * 2; ++i) {
-                    spf.println(signalk_paths[i]);
+                    spf.println(get_signalk_path_by_index(i));
                 }
                 spf.flush();
                 spf.close();
@@ -2670,47 +2696,159 @@ void handle_save_gauges() {
     }
 }
 
-// Save the screen settings now, outside the web page (e.g. the AIS range
-// buttons on the display). Writes the NVS blob for screen s and, when a card
-// is fitted, /config/screens.bin (which is loaded in preference to NVS).
-// Returns false if it should be tried again later.
-bool save_screen_config_now(int s) {
-    if (s < 0 || s >= NUM_SCREENS) return true;
-    for (int i = 0; i < NUM_SCREENS; ++i)
-        for (int g = 0; g < 2; ++g) for (int p = 0; p < 5; ++p) screen_configs[i].cal[g][p] = gauge_cal[i][g][p];
+namespace {
+constexpr const char *screen_tmp = "/config/screens.bin.tmp";
+constexpr const char *screen_path = "/config/screens.bin";
+constexpr const char *screen_backup = "/config/screens.bin.bak";
 
-    nvs_handle_t h;
-    if (nvs_open(PREF_NAMESPACE, NVS_READWRITE, &h) == ESP_OK) {
-        char key[16];
-        snprintf(key, sizeof(key), "screen%d", s);
-        esp_err_t err = nvs_set_blob(h, key, &screen_configs[s], sizeof(ScreenConfig));
-        nvs_commit(h);
-        nvs_close(h);
-        Serial.printf("[SAVE] screen %d to NVS -> %s\n", s + 1, esp_err_to_name(err));
+bool stage_screen_file(int screen, const ScreenConfig &draft) {
+    if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 20 * 1024) return false;
+    if (!SD_MMC.exists("/config") && !SD_MMC.mkdir("/config")) return false;
+    File f = SD_MMC.open(screen_tmp, FILE_WRITE);
+    if (!f) return false;
+    bool ok = true;
+    for (int i = 0; i < NUM_SCREENS && ok; ++i) {
+        const ScreenConfig &config = i == screen ? draft : screen_configs[i];
+        ok = f.write(reinterpret_cast<const uint8_t *>(&config), sizeof(config)) == sizeof(config);
     }
-
-    if (SD_MMC.cardType() == CARD_NONE) return true;
-    // SDMMC needs internal RAM for DMA; try again later if it's short
-    if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 20 * 1024) {
-        Serial.println("[SAVE] internal RAM low, card write postponed");
-        return false;
-    }
-    if (!SD_MMC.exists("/config")) SD_MMC.mkdir("/config");
-    size_t total = sizeof(ScreenConfig) * NUM_SCREENS;
-    File f = SD_MMC.open("/config/screens.bin.tmp", FILE_WRITE);
-    if (!f) { Serial.println("[SAVE] can't open /config/screens.bin.tmp"); return true; }
-    size_t wrote = f.write((const uint8_t *)screen_configs, total);
     f.flush();
     f.close();
-    if (wrote == total) {
-        SD_MMC.remove("/config/screens.bin");
-        SD_MMC.rename("/config/screens.bin.tmp", "/config/screens.bin");
-        Serial.printf("[SAVE] screen %d to /config/screens.bin\n", s + 1);
-    } else {
-        SD_MMC.remove("/config/screens.bin.tmp");
-        Serial.printf("[SAVE] short write to card (%u/%u B), original kept\n", (unsigned)wrote, (unsigned)total);
+    if (!ok) SD_MMC.remove(screen_tmp);
+    return ok;
+}
+
+ScreenSettingsSave publish_screen_file() {
+    if (SD_MMC.exists(screen_backup)) {
+        const bool ready = SD_MMC.exists(screen_path) ? SD_MMC.remove(screen_backup)
+                                                     : SD_MMC.rename(screen_backup, screen_path);
+        if (!ready) return ScreenSettingsSave::Failed;
     }
-    return true;
+    const bool had_original = SD_MMC.exists(screen_path);
+    if (had_original && !SD_MMC.rename(screen_path, screen_backup))
+        return ScreenSettingsSave::Failed;
+    if (!SD_MMC.rename(screen_tmp, screen_path)) {
+        if (had_original && !SD_MMC.rename(screen_backup, screen_path))
+            return ScreenSettingsSave::RecoveryFailed;
+        return ScreenSettingsSave::Failed;
+    }
+    if (had_original && !SD_MMC.remove(screen_backup))
+        Serial.println("[SAVE] Previous screen backup could not be removed");
+    return ScreenSettingsSave::Saved;
+}
+
+// Keep the exact previous NVS value (including a missing key) for rollback.
+struct ScreenNvsWrite {
+    const char *ns;
+    String key;
+    const char *text;
+    const ScreenConfig *blob = nullptr;
+    nvs_handle_t handle = 0;
+    std::vector<uint8_t> previous;
+    bool missing = false;
+    bool attempted = false;
+
+    esp_err_t snapshot() {
+        auto err = nvs_open(ns, NVS_READWRITE, &handle);
+        if (err != ESP_OK) return err;
+        size_t length = 0;
+        err = blob ? nvs_get_blob(handle, key.c_str(), nullptr, &length)
+                   : nvs_get_str(handle, key.c_str(), nullptr, &length);
+        if (err == ESP_ERR_NVS_NOT_FOUND) {
+            missing = true;
+            return ESP_OK;
+        }
+        if (err != ESP_OK) return err;
+        previous.resize(length);
+        return blob ? nvs_get_blob(handle, key.c_str(), previous.data(), &length)
+                    : nvs_get_str(handle, key.c_str(), reinterpret_cast<char *>(previous.data()), &length);
+    }
+
+    esp_err_t write() {
+        attempted = true;
+        auto err = blob ? nvs_set_blob(handle, key.c_str(), blob, sizeof(*blob))
+                        : nvs_set_str(handle, key.c_str(), text);
+        return err == ESP_OK ? nvs_commit(handle) : err;
+    }
+
+    bool restore() {
+        if (!attempted) return true;
+        auto err = missing ? nvs_erase_key(handle, key.c_str())
+                 : blob ? nvs_set_blob(handle, key.c_str(), previous.data(), previous.size())
+                        : nvs_set_str(handle, key.c_str(), reinterpret_cast<const char *>(previous.data()));
+        if (missing && err == ESP_ERR_NVS_NOT_FOUND) return true;
+        if (err == ESP_OK) err = nvs_commit(handle);
+        if (err != ESP_OK) Serial.printf("[SAVE] Restore %s failed: %s\n", key.c_str(), esp_err_to_name(err));
+        return err == ESP_OK;
+    }
+
+    ~ScreenNvsWrite() { if (handle) nvs_close(handle); }
+};
+
+ScreenSettingsSave persist_screen(int s, const ScreenConfig &config,
+                                  const String *paths, const String *labels) {
+    const bool card = SD_MMC.cardType() != CARD_NONE;
+    if (card && !stage_screen_file(s, config)) {
+        Serial.printf("[SAVE] Could not stage screen %d on SD\n", s + 1);
+        return ScreenSettingsSave::Failed;
+    }
+    String joined;
+    if (labels) {
+        for (int i = 0; i < 4; ++i) {
+            if (i) joined += '\x1f';
+            joined += labels[i];
+        }
+    }
+    ScreenNvsWrite writes[] = {
+        {PREF_NAMESPACE, String("screen") + s, nullptr, &config},
+        {SETTINGS_NAMESPACE, String("skpath_") + (2 * s), paths ? paths[0].c_str() : nullptr},
+        {SETTINGS_NAMESPACE, String("skpath_") + (2 * s + 1), paths ? paths[1].c_str() : nullptr},
+        {LABELS_NAMESPACE, String("s") + s, labels ? joined.c_str() : nullptr}
+    };
+    auto result = ScreenSettingsSave::Saved;
+    for (auto &entry : writes) {
+        if (!entry.blob && !entry.text) continue;
+        const auto err = entry.snapshot();
+        if (err != ESP_OK) {
+            Serial.printf("[SAVE] Read %s failed: %s\n", entry.key.c_str(), esp_err_to_name(err));
+            result = ScreenSettingsSave::Failed;
+            break;
+        }
+    }
+    for (auto &entry : writes) {
+        if (result != ScreenSettingsSave::Saved) break;
+        if (!entry.handle) continue;
+        const auto err = entry.write();
+        if (err != ESP_OK) {
+            Serial.printf("[SAVE] Write %s failed: %s\n", entry.key.c_str(), esp_err_to_name(err));
+            result = ScreenSettingsSave::Failed;
+        }
+    }
+    if (result == ScreenSettingsSave::Saved && card) result = publish_screen_file();
+    if (result != ScreenSettingsSave::Saved) {
+        for (auto &entry : writes)
+            if (!entry.restore()) result = ScreenSettingsSave::RecoveryFailed;
+        if (card && SD_MMC.exists(screen_tmp)) SD_MMC.remove(screen_tmp);
+        Serial.printf("[SAVE] Screen %d save failed\n", s + 1);
+    }
+    return result;
+}
+} // namespace
+
+bool save_screen_config_now(int s) {
+    if (s < 0 || s >= NUM_SCREENS) return false;
+    return persist_screen(s, screen_configs[s], nullptr, nullptr) == ScreenSettingsSave::Saved;
+}
+
+ScreenSettingsSave save_screen_settings_draft(int s, const ScreenConfig &config,
+                                              const String paths[2], const String labels[4]) {
+    if (s < 0 || s >= NUM_SCREENS) return ScreenSettingsSave::Failed;
+    const auto result = persist_screen(s, config, paths, labels);
+    if (result != ScreenSettingsSave::Saved) return result;
+    screen_configs[s] = config;
+    memcpy(gauge_cal[s], config.cal, sizeof(config.cal));
+    for (int i = 0; i < 2; ++i) set_signalk_path_by_index(s * 2 + i, paths[i]);
+    for (int i = 0; i < 4; ++i) g_custom_labels[s * 4 + i] = labels[i];
+    return result;
 }
 
 // Data Sources page: which NMEA 2000 device and instance each value is
@@ -3663,9 +3801,45 @@ uint16_t get_signalk_server_port() {
 }
 
 
+static bool lock_gauge_paths() {
+    if (sensor_mutex != NULL && xSemaphoreTake(sensor_mutex, portMAX_DELAY)) return true;
+    Serial.println("[CONFIG] Could not lock gauge paths");
+    return false;
+}
+
 String get_signalk_path_by_index(int idx) {
-    if (idx >= 0 && idx < NUM_SCREENS * 2) return signalk_paths[idx];
-    return "";
+    if (idx < 0 || idx >= NUM_SCREENS * 2 || !lock_gauge_paths()) return "";
+    String path = signalk_paths[idx];
+    xSemaphoreGive(sensor_mutex);
+    return path;
+}
+
+int find_gauge_path_index(const String& path) {
+    if (path.length() == 0 || !lock_gauge_paths()) return -1;
+
+    int index = -1;
+    for (int i = 0; i < NUM_SCREENS * 2; ++i) {
+        if (signalk_paths[i] == path) {
+            index = i;
+            break;
+        }
+    }
+    xSemaphoreGive(sensor_mutex);
+    return index;
+}
+
+void set_signalk_path_by_index(int idx, const String& path) {
+    if (idx < 0 || idx >= NUM_SCREENS * 2 || !lock_gauge_paths()) return;
+    signalk_paths[idx] = path;
+    xSemaphoreGive(sensor_mutex);
+}
+
+std::vector<String> get_screen_background_assets() {
+    return g_bgFiles;
+}
+
+std::vector<String> get_screen_icon_assets() {
+    return g_iconFiles;
 }
 
 // Get SignalK paths needed by a single screen (0-based index)
@@ -3683,8 +3857,8 @@ std::vector<String> get_signalk_paths_for_screen(int s) {
     };
 
     // Gauge paths (top = s*2, bottom = s*2+1)
-    add(signalk_paths[s * 2].c_str());
-    add(signalk_paths[s * 2 + 1].c_str());
+    add(get_signalk_path_by_index(s * 2).c_str());
+    add(get_signalk_path_by_index(s * 2 + 1).c_str());
 
     switch (screen_configs[s].display_type) {
         case DISPLAY_TYPE_GAUGE:
@@ -3736,7 +3910,7 @@ std::vector<String> get_all_signalk_paths() {
     
     // Add gauge paths
     for (int i = 0; i < NUM_SCREENS * 2; i++) {
-        String path = signalk_paths[i];
+        String path = get_signalk_path_by_index(i);
         if (path.length() > 0 && unique_paths.find(path) == unique_paths.end()) {
             unique_paths.insert(path);
             all_paths.push_back(path);

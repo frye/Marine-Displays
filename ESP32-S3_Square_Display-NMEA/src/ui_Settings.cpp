@@ -1,4 +1,5 @@
 #include "ui_Settings.h"
+#include "per_screen_settings_editor.h"
 #include "ui.h"
 #include "Display_ST7701.h"
 #include "TCA9554PWR.h"  // For buzzer control
@@ -51,7 +52,8 @@ uint16_t buzzer_cooldown_sec = 60; // default 60s
 
 // Brightness level: 0=Normal, 1=Dim, 2=Night, 3=Night+
 uint8_t brightness_level = 0;
-static lv_obj_t *night_overlays[6] = {NULL}; // 0-4 = Screen1-5, 5 = Settings
+static constexpr int editor_overlay_index = 6;
+static lv_obj_t *night_overlays[editor_overlay_index + 1] = {};
 static lv_obj_t *ui_BrightnessDrop = NULL;
 static lv_obj_t *ui_BrightnessLevelLabel = NULL;
 static lv_obj_t *ui_BrightnessSliderWidget = NULL;  // brightness slider (both V3 and V4)
@@ -489,9 +491,9 @@ static void apply_overlay_style(lv_obj_t *overlay, uint8_t level) {
 }
 
 extern "C" void night_mode_init_overlays(void) {
-    lv_obj_t *screens[6] = {ui_Screen1, ui_Screen2, ui_Screen3,
-                             ui_Screen4, ui_Screen5, ui_Settings};
-    for (int i = 0; i < 6; i++) {
+    lv_obj_t *screens[editor_overlay_index + 1] = {ui_Screen1, ui_Screen2, ui_Screen3,
+        ui_Screen4, ui_Screen5, ui_Settings, ui_screen_settings_editor_screen()};
+    for (int i = 0; i <= editor_overlay_index; i++) {
         if (screens[i] && !night_overlays[i]) {
             night_overlays[i] = create_night_overlay(screens[i]);
         }
@@ -499,6 +501,10 @@ extern "C" void night_mode_init_overlays(void) {
     if (brightness_level > 0) {
         set_brightness_level(brightness_level);
     }
+}
+
+extern "C" void night_mode_raise_editor_overlay(void) {
+    if (auto *overlay = night_overlays[editor_overlay_index]) lv_obj_move_foreground(overlay);
 }
 
 // Non-linear slider-to-PWM mapping for V4.
@@ -594,7 +600,7 @@ extern "C" void set_brightness_level(uint8_t level) {
             // Overlay opacity: slider 109→10 → light to heavy red
             // Map slider_val 10-109 to opacity 30-230
             uint8_t opa = (uint8_t)(230 - ((slider_val - 10) * 200 / 99));
-            for (int i = 0; i < 6; i++) {
+            for (int i = 0; i <= editor_overlay_index; i++) {
                 if (night_overlays[i]) {
                     lv_obj_set_style_bg_color(night_overlays[i], lv_color_make(40, 0, 0), 0);
                     lv_obj_set_style_bg_opa(night_overlays[i], opa, 0);
@@ -604,7 +610,7 @@ extern "C" void set_brightness_level(uint8_t level) {
             }
         } else {
             // Hide red overlays
-            for (int i = 0; i < 6; i++) {
+            for (int i = 0; i <= editor_overlay_index; i++) {
                 if (night_overlays[i]) {
                     lv_obj_add_flag(night_overlays[i], LV_OBJ_FLAG_HIDDEN);
                 }
@@ -634,7 +640,7 @@ extern "C" void set_brightness_level(uint8_t level) {
         // V3: use overlay-based 4-step dimming (level 0-3)
         if (level > 3) level = 0;
         brightness_level = level;
-        for (int i = 0; i < 6; i++) {
+        for (int i = 0; i <= editor_overlay_index; i++) {
             if (night_overlays[i]) {
                 if (level > 0) {
                     apply_overlay_style(night_overlays[i], level);

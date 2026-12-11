@@ -6,6 +6,7 @@
 ******************************************************************************/
 #include <soc/soc_memory_layout.h>
 #include "LVGL_Driver.h"
+#include "per_screen_settings_editor.h"
 #include "esp_timer.h"
 #include "SD_Card.h"
 #include <SD_MMC.h>
@@ -247,7 +248,9 @@ void tap_reset_ignore_press() { g_tap_counter.ignore_press(); }
 extern lv_obj_t *ui_Settings;
 // Taps on the Settings panel are for its controls (brightness slider etc.),
 // so they don't count towards the 5-tap reset.
-static bool taps_count_here() { return !(ui_Settings && lv_scr_act() == ui_Settings); }
+static bool taps_count_here() {
+    return lv_scr_act() != ui_Settings && !ui_screen_settings_editor_active();
+}
 
 void Lvgl_Touchpad_Read( lv_indev_drv_t * indev_drv, lv_indev_data_t * data )
 {

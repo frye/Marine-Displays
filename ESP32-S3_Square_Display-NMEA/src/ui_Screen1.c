@@ -60,6 +60,10 @@ static void screen1_swipe_event_cb(lv_event_t * e)
                 lv_scr_load_anim(ui_Settings, LV_SCR_LOAD_ANIM_MOVE_BOTTOM, 300, 0, false);
             }
         }
+        else if (delta_y < -50 && abs(delta_y) > abs(delta_x) && swipe_start_y >= 416) {
+            // Swipe up - edit this screen without changing unit settings.
+            ui_screen_settings_editor_open(1);
+        }
         
         swipe_in_progress = false;
     }

@@ -6,6 +6,7 @@
 #include "ui.h"
 #include "ui_helpers.h"
 #include "ui_Settings.h"
+#include "per_screen_settings_editor.h"
 
 // Forward declare needle update helper (defined in main.cpp)
 void update_needles_for_screen(int screen_num);
@@ -45,6 +46,7 @@ ui_Screen3_screen_init();
 ui_Screen4_screen_init();
 ui_Screen5_screen_init();
 ui_Settings_screen_init();
+ui_screen_settings_editor_init();
 ui____initial_actions0 = lv_obj_create(NULL);
 lv_disp_load_scr( ui_Screen1);
 }

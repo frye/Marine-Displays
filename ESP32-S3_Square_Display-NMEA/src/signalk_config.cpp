@@ -101,9 +101,6 @@ float get_fresh_value_by_path(const String& path, uint32_t max_age_ms) {
     return get_sensor_value_by_path(path);
 }
 
-// Path array for gauge parameter slots (loaded from NVS/SD config)
-static String signalk_paths[TOTAL_PARAMS];
-
 // Public enqueue wrapper — no-op in NMEA mode (no WebSocket)
 void enqueue_signalk_message(const String &msg) { (void)msg; }
 
@@ -223,11 +220,8 @@ float get_sensor_value_by_path(const String& path) {
     if (path.length() == 0) return NAN;
     
     // First check if it's in the gauge paths array
-    for (int i = 0; i < TOTAL_PARAMS; i++) {
-        if (signalk_paths[i] == path) {
-            return get_sensor_value(i);
-        }
-    }
+    if (const int index = find_gauge_path_index(path); index >= 0)
+        return get_sensor_value(index);
     
     // Check extended storage
     if (sensor_mutex != NULL && xSemaphoreTake(sensor_mutex, pdMS_TO_TICKS(50))) {
@@ -261,11 +255,9 @@ void set_sensor_value_by_path(const String& path, float value) {
     }
 
     // Check gauge paths first
-    for (int i = 0; i < TOTAL_PARAMS; i++) {
-        if (signalk_paths[i] == path) {
-            set_sensor_value(i, value);
-            return;
-        }
+    if (const int index = find_gauge_path_index(path); index >= 0) {
+        set_sensor_value(index, value);
+        return;
     }
 
     // Store in extended map
@@ -296,11 +288,8 @@ String get_sensor_unit_by_path(const String& path) {
     if (path.length() == 0) return "";
     
     // First check gauge paths
-    for (int i = 0; i < TOTAL_PARAMS; i++) {
-        if (signalk_paths[i] == path) {
-            return get_sensor_unit(i);
-        }
-    }
+    if (const int index = find_gauge_path_index(path); index >= 0)
+        return get_sensor_unit(index);
     
     // Check extended storage
     if (sensor_mutex != NULL && xSemaphoreTake(sensor_mutex, pdMS_TO_TICKS(50))) {
@@ -318,11 +307,8 @@ String get_sensor_description_by_path(const String& path) {
     if (path.length() == 0) return "";
     
     // First check gauge paths
-    for (int i = 0; i < TOTAL_PARAMS; i++) {
-        if (signalk_paths[i] == path) {
-            return get_sensor_description(i);
-        }
-    }
+    if (const int index = find_gauge_path_index(path); index >= 0)
+        return get_sensor_description(index);
     
     // Check extended storage
     if (sensor_mutex != NULL && xSemaphoreTake(sensor_mutex, pdMS_TO_TICKS(50))) {
@@ -358,12 +344,7 @@ void schedule_signalk_ws_resume() { }
 volatile bool g_signalk_ws_resume_pending = false;
 
 void subscribe_to_active_screen(int) { }
-void refresh_signalk_subscriptions() {
-    // Reload paths from config (needed so get_sensor_value_by_path works)
-    for (int i = 0; i < TOTAL_PARAMS; i++) {
-        signalk_paths[i] = get_signalk_path_by_index(i);
-    }
-}
+void refresh_signalk_subscriptions() { }
 
 // ── No-data detection ───────────────────────────────────────────────────────
 // Gauge needles hide and value screens show "--" when a path has sent nothing
@@ -391,9 +372,8 @@ float get_live_sensor_value(int index) {
 
 float get_live_value_by_path(const String& path) {
     if (path.length() == 0) return NAN;
-    for (int i = 0; i < TOTAL_PARAMS; i++) {
-        if (signalk_paths[i] == path) return get_live_sensor_value(i);
-    }
+    if (const int index = find_gauge_path_index(path); index >= 0)
+        return get_live_sensor_value(index);
     if (no_data(get_sensor_age_ms_by_path(path))) return NAN;
     return get_sensor_value_by_path(path);
 }

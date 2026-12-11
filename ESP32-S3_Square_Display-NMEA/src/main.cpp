@@ -15,6 +15,7 @@ bool test_mode = false;
 #include "SD_Card.h"
 #include "ui.h"
 #include "ui_Settings.h"
+#include "per_screen_settings_editor.h"
 #include "signalk_config.h"
 #include "nmea2000_config.h"
 #include "nmea0183_input.h"
@@ -140,7 +141,7 @@ void set_auto_scroll_interval(uint16_t sec) {
         // Create a timer that only advances screens when Settings is NOT active
         auto_scroll_timer = lv_timer_create([](lv_timer_t *t){ (void)t;
             // Do not auto-advance when the Settings screen is open
-            if (lv_scr_act() == ui_Settings) return;
+            if (lv_scr_act() == ui_Settings || ui_screen_settings_editor_active()) return;
             ui_next_screen();
         }, (uint32_t)sec * 1000, NULL);
     }
@@ -776,6 +777,8 @@ static void update_graph_display_for_screen(int screen_num) {
     if (graph_path_2.length() > 0) {
         get_path_data(graph_path_2, graph_value_2, graph_unit_2, graph_description_2);
     }
+    if (const char *label = get_custom_label(screen_idx, 0); *label) graph_description = label;
+    if (const char *label = get_custom_label(screen_idx, 1); *label) graph_description_2 = label;
     
     // Update graph display (adds new data point)
     graph_display_update(screen_idx, 
@@ -1269,6 +1272,9 @@ void setup() {
 
 
     
+    // Path accessors use this mutex while loading persisted configuration.
+    init_sensor_mutex();
+
     // Load persisted preferences BEFORE initializing the UI so dynamic image paths
     // are available during screen construction.
     load_preferences();
@@ -1322,9 +1328,6 @@ void setup() {
     if (auto_scroll_sec > 0) {
         set_auto_scroll_interval(auto_scroll_sec);
     }
-    
-    // Initialize sensor mutex for thread-safe access
-    init_sensor_mutex();
     
     // Enable WiFi with optimizations
     Serial.println("Starting WiFi setup...");

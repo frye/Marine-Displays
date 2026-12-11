@@ -5,7 +5,9 @@
 #include <Arduino.h>
 #include <WebServer.h>
 #include <vector>
+#include <utility>
 #include "signalk_config.h"  // For NUM_SCREENS, TOTAL_PARAMS
+#include "screen_config_c_api.h"
 
 #include "calibration_types.h"
 extern GaugeCalibrationPoint (*gauge_cal)[2][5];   // [NUM_SCREENS][2][5], in PSRAM
@@ -89,7 +91,15 @@ uint16_t get_signalk_server_port();
 
 // Get/set configured Signal K path by index (0-9)
 String get_signalk_path_by_index(int index);
+int find_gauge_path_index(const String& path);
 void set_signalk_path_by_index(int index, const String& path);
+std::vector<String> get_screen_background_assets();
+std::vector<String> get_screen_icon_assets();
+std::vector<std::pair<int, String>> get_screen_data_sources();
+enum class ScreenSettingsSave { Saved, Failed, RecoveryFailed };
+ScreenSettingsSave save_screen_settings_draft(int screen_idx, const ScreenConfig &config,
+                                              const String paths[2], const String labels[4]);
+bool save_screen_config_now(int screen_idx);
 
 // Get Signal K paths needed by a single screen (0-based index)
 std::vector<String> get_signalk_paths_for_screen(int screen_idx);

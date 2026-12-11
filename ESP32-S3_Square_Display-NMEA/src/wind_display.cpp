@@ -14,6 +14,7 @@
 
 #include "psram_alloc.h"
 #include "wind_display.h"
+#include "network_setup.h"
 #include "ui.h"
 #include "screen_config_c_api.h"
 #include "unit_convert.h"
@@ -660,6 +661,8 @@ void wind_display_update_field(int n, int side, int use_default,
         u = unit ? unit : "";
         d = description ? description : "";
     }
+
+    if (const char *label = get_custom_label(n, 2 + side); *label) d = label;
 
     bool changed = strcmp(lv_label_get_text(s.f_val[side]), vbuf) != 0 ||
                    strcmp(lv_label_get_text(s.f_unit[side]), u) != 0 ||

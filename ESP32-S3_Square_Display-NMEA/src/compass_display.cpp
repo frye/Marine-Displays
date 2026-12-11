@@ -1,5 +1,6 @@
 #include "psram_alloc.h"
 #include "compass_display.h"
+#include "network_setup.h"
 #include "ui.h"
 #include "screen_config_c_api.h"
 #include "unit_convert.h"
@@ -370,7 +371,8 @@ void compass_display_update_bl(int n, float value, const char* unit, const char*
     else              format_display_value(buf, sizeof(buf), value, description);
     lv_label_set_text(c_bl_val[n],  buf);
     lv_label_set_text(c_bl_unit[n], unit        ? unit        : "");
-    lv_label_set_text(c_bl_desc[n], description ? description : "");
+    const char *label = get_custom_label(n, 2);
+    lv_label_set_text(c_bl_desc[n], *label ? label : (description ? description : ""));
 }
 
 void compass_display_update_br(int n, float value, const char* unit, const char* description) {
@@ -380,7 +382,8 @@ void compass_display_update_br(int n, float value, const char* unit, const char*
     else              format_display_value(buf, sizeof(buf), value, description);
     lv_label_set_text(c_br_val[n],  buf);
     lv_label_set_text(c_br_unit[n], unit        ? unit        : "");
-    lv_label_set_text(c_br_desc[n], description ? description : "");
+    const char *label = get_custom_label(n, 3);
+    lv_label_set_text(c_br_desc[n], *label ? label : (description ? description : ""));
 }
 
 void compass_display_destroy(int n) {
