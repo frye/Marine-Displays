@@ -78,6 +78,7 @@ void ui_destroy(void);
 int ui_get_current_screen(void);
 void ui_next_screen(void);
 void ui_prev_screen(void);
+void ui_screen_settings_editor_open(int screen_num);
 // Set active screen directly (1-5)
 void ui_set_screen(int screen_num);
 

@@ -74,6 +74,10 @@ uint16_t get_signalk_server_port();
 // Get/set configured Signal K path by index (0-9)
 String get_signalk_path_by_index(int index);
 void set_signalk_path_by_index(int index, const String& path);
+std::vector<String> get_screen_background_assets();
+std::vector<String> get_screen_icon_assets();
+bool save_custom_labels_for_screen(int screen_idx, const String labels[4]);
+bool save_screen_config_now(int screen_idx);
 
 // Get Signal K paths needed by a single screen (0-based index)
 std::vector<String> get_signalk_paths_for_screen(int screen_idx);
