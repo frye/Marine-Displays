@@ -62,6 +62,22 @@ extern volatile uint16_t g_pending_auto_scroll_sec;
 // Check if WiFi is connected
 bool is_wifi_connected();
 
+// WiFi power setting (NVS "settings" / "wifi_power"):
+//   On         — radio always awake (default)
+//   Power save — modem sleep between router beacons while connected
+//   Off        — no WiFi at all; only wired NMEA 2000 works. Can only be chosen
+//                on the display, and is applied at the next boot.
+enum WifiPowerSetting : uint8_t { WIFI_POWER_SETTING_ON = 0, WIFI_POWER_SETTING_SAVE = 1, WIFI_POWER_SETTING_OFF = 2 };
+uint8_t wifi_power_setting();
+// Saves the setting. On <-> Power save is applied straight away; changes to or
+// from Off need a restart (the caller restarts).
+void set_wifi_power_setting(uint8_t setting);
+// Off is only allowed with a touch screen (to turn it back on) and the wired
+// NMEA 2000 port as the data source (the WiFi gateway and NMEA 0183 need WiFi).
+bool wifi_off_allowed();
+// True when WiFi was left off at this boot.
+bool wifi_radio_off();
+
 // Own ship MMSI for AIS self-filtering
 extern String saved_own_mmsi;
 

@@ -38,6 +38,9 @@ lv_obj_t *ui_BuzzerCooldownDrop = NULL;
 lv_obj_t *ui_BuzzerCooldownLabel = NULL;
 static lv_obj_t *ui_ScreenOffDrop = NULL;
 static lv_obj_t *ui_ScreenOffLabel = NULL;
+static lv_obj_t *ui_WifiDrop = NULL;
+static lv_obj_t *s_wifi_dialog = NULL;     // confirm / info overlay for the WiFi setting
+static uint8_t s_wifi_pending = WIFI_POWER_SETTING_ON;
 
 // Timer to periodically sync settings with values (in case web page changes them)
 static lv_timer_t *settings_refresh_timer = NULL;
@@ -156,6 +159,16 @@ static void buzzer_switch_event_cb(lv_event_t *e)
 // Update IP address and RSSI when screen is shown
 extern "C" void update_ip_address(void)
 {
+    if (wifi_radio_off()) {
+        if (ui_IPLabel != NULL) {
+            lv_label_set_text(ui_IPLabel, "WiFi off");
+            lv_obj_set_style_text_color(ui_IPLabel, lv_color_hex(0x808080), 0);
+        }
+        lv_obj_t *hide[] = {ui_APCredsLabel, ui_RSSITitle, ui_RSSIBar, ui_RSSILabel};
+        for (lv_obj_t *o : hide) if (o != NULL) lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+
     bool connected = (WiFi.status() == WL_CONNECTED);
     IPAddress apIP = WiFi.softAPIP();
     bool in_ap_mode = !connected && apIP != INADDR_NONE && apIP != IPAddress(0, 0, 0, 0);
@@ -287,7 +300,105 @@ extern "C" void update_settings_values(void)
         lv_dropdown_set_selected(ui_ScreenOffDrop, sel);
     }
 
+    // WiFi power (the web page can switch On / Power save)
+    if (ui_WifiDrop != NULL && s_wifi_dialog == NULL) {
+        lv_dropdown_set_selected(ui_WifiDrop, wifi_power_setting());
+    }
+}
 
+// ── WiFi power setting ────────────────────────────────────────────────
+static void wifi_dialog_close() {
+    if (s_wifi_dialog != NULL) {
+        lv_obj_del(s_wifi_dialog);
+        s_wifi_dialog = NULL;
+    }
+    if (ui_WifiDrop != NULL) lv_dropdown_set_selected(ui_WifiDrop, wifi_power_setting());
+}
+
+static lv_obj_t *wifi_dialog_button(lv_obj_t *parent, const char *text, lv_color_t color,
+                                    lv_align_t align, lv_event_cb_t cb) {
+    lv_obj_t *btn = lv_btn_create(parent);
+    lv_obj_set_size(btn, 130, 44);
+    lv_obj_align(btn, align, 0, 0);
+    lv_obj_set_style_bg_color(btn, color, 0);
+    lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *lbl = lv_label_create(btn);
+    lv_label_set_text(lbl, text);
+    lv_obj_center(lbl);
+    return btn;
+}
+
+// Shows a message over the Settings screen. With confirm=true it offers
+// Cancel / Restart and applies s_wifi_pending on Restart; otherwise just OK.
+static void wifi_dialog_show(const char *text, bool confirm) {
+    if (s_wifi_dialog != NULL || ui_Settings == NULL) return;
+    s_wifi_dialog = lv_obj_create(ui_Settings);
+    lv_obj_remove_style_all(s_wifi_dialog);
+    lv_obj_set_size(s_wifi_dialog, 480, 480);
+    lv_obj_center(s_wifi_dialog);
+    lv_obj_set_style_bg_color(s_wifi_dialog, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(s_wifi_dialog, LV_OPA_70, 0);
+    lv_obj_clear_flag(s_wifi_dialog, LV_OBJ_FLAG_SCROLLABLE);   // stays clickable: blocks the widgets below
+
+    lv_obj_t *box = lv_obj_create(s_wifi_dialog);
+    lv_obj_set_size(box, 400, 290);
+    lv_obj_center(box);
+    lv_obj_clear_flag(box, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_color(box, lv_color_hex(0x2A2A2A), 0);
+    lv_obj_set_style_border_color(box, lv_color_hex(0x555555), 0);
+    lv_obj_set_style_pad_all(box, 16, 0);
+
+    lv_obj_t *msg = lv_label_create(box);
+    lv_label_set_long_mode(msg, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(msg, lv_pct(100));
+    lv_label_set_text(msg, text);
+    lv_obj_set_style_text_color(msg, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_align(msg, LV_ALIGN_TOP_LEFT, 0, 0);
+
+    if (!confirm) {
+        wifi_dialog_button(box, "OK", lv_color_hex(0x2266AA), LV_ALIGN_BOTTOM_MID,
+                           [](lv_event_t *) { wifi_dialog_close(); });
+        return;
+    }
+    wifi_dialog_button(box, "Cancel", lv_color_hex(0x555555), LV_ALIGN_BOTTOM_LEFT,
+                       [](lv_event_t *) { wifi_dialog_close(); });
+    wifi_dialog_button(box, "Restart", lv_color_hex(0xAA4422), LV_ALIGN_BOTTOM_RIGHT,
+                       [](lv_event_t *e) {
+        set_wifi_power_setting(s_wifi_pending);
+        lv_obj_t *box = lv_obj_get_parent(lv_event_get_target(e));
+        // Hide the buttons rather than delete them: one is running this callback.
+        for (uint32_t i = 1; i < lv_obj_get_child_cnt(box); i++)
+            lv_obj_add_flag(lv_obj_get_child(box, i), LV_OBJ_FLAG_HIDDEN);
+        lv_obj_t *msg = lv_obj_get_child(box, 0);
+        lv_label_set_text(msg, "Restarting...");
+        lv_obj_center(msg);
+        // Let the message draw before restarting
+        lv_timer_create([](lv_timer_t *) { ESP.restart(); }, 500, NULL);
+    });
+}
+
+static void wifi_drop_event_cb(lv_event_t *e) {
+    uint8_t want = (uint8_t)lv_dropdown_get_selected(lv_event_get_target(e));
+    if (want == wifi_power_setting()) return;
+
+    if (want == WIFI_POWER_SETTING_OFF) {
+        if (!wifi_off_allowed()) {
+            wifi_dialog_show("WiFi can only be turned off when the display reads the wired "
+                             "NMEA 2000 port.\n\nThe WiFi gateway and NMEA 0183 inputs need WiFi.", false);
+            return;
+        }
+        s_wifi_pending = want;
+        wifi_dialog_show("Turn WiFi off?\n\nThe web page, setup hotspot and updates stop working. "
+                         "Only wired NMEA 2000 data is shown. You can turn WiFi back on here.\n\n"
+                         "The display will restart.", true);
+        return;
+    }
+    if (wifi_radio_off()) {
+        s_wifi_pending = want;
+        wifi_dialog_show("Turn WiFi back on?\n\nThe display will restart.", true);
+        return;
+    }
+    set_wifi_power_setting(want);   // On <-> Power save, applied straight away
 }
 
 // Event handler for back button (swipe up)
@@ -581,6 +692,7 @@ extern "C" void ui_Settings_screen_init(void)
             lv_timer_del(settings_refresh_timer);
             settings_refresh_timer = NULL;
         }
+        wifi_dialog_close();
     }, LV_EVENT_SCREEN_UNLOADED, NULL);
     
     printf("Settings swipe events registered\n");
@@ -619,7 +731,7 @@ extern "C" void ui_Settings_screen_init(void)
     lv_label_set_text(ui_BuzzerLabel, "Buzzer:");
     lv_obj_set_style_text_color(ui_BuzzerLabel, lv_color_hex(0xFFFFFF), 0);
     lv_obj_set_x(ui_BuzzerLabel, -155);
-    lv_obj_set_y(ui_BuzzerLabel, -40);
+    lv_obj_set_y(ui_BuzzerLabel, -5);
     lv_obj_set_align(ui_BuzzerLabel, LV_ALIGN_CENTER);
 
     // Buzzer mode dropdown (Off / Global / Per-screen)
@@ -628,7 +740,7 @@ extern "C" void ui_Settings_screen_init(void)
     lv_obj_set_width(ui_BuzzerSwitch, 120);
     lv_obj_set_height(ui_BuzzerSwitch, 32);
     lv_obj_set_x(ui_BuzzerSwitch, -55);
-    lv_obj_set_y(ui_BuzzerSwitch, -40);
+    lv_obj_set_y(ui_BuzzerSwitch, -5);
     lv_obj_set_align(ui_BuzzerSwitch, LV_ALIGN_CENTER);
     lv_obj_add_event_cb(ui_BuzzerSwitch, buzzer_switch_event_cb, LV_EVENT_VALUE_CHANGED, NULL);
 
@@ -649,7 +761,7 @@ extern "C" void ui_Settings_screen_init(void)
     lv_obj_set_width(ui_BuzzerCooldownDrop, 110);
     lv_obj_set_height(ui_BuzzerCooldownDrop, 32);
     lv_obj_set_x(ui_BuzzerCooldownDrop, 80);
-    lv_obj_set_y(ui_BuzzerCooldownDrop, -40);
+    lv_obj_set_y(ui_BuzzerCooldownDrop, -5);
     lv_obj_set_align(ui_BuzzerCooldownDrop, LV_ALIGN_CENTER);
 
     // Map persisted seconds to dropdown index
@@ -704,7 +816,7 @@ extern "C" void ui_Settings_screen_init(void)
     lv_obj_set_style_text_color(ui_APCredsLabel, lv_color_hex(0xFFAA00), 0);
     lv_obj_set_style_text_font(ui_APCredsLabel, &lv_font_montserrat_14, 0);
     lv_obj_set_x(ui_APCredsLabel, 0);
-    lv_obj_set_y(ui_APCredsLabel, -100);
+    lv_obj_set_y(ui_APCredsLabel, -105);
     lv_obj_set_align(ui_APCredsLabel, LV_ALIGN_CENTER);
     lv_label_set_long_mode(ui_APCredsLabel, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(ui_APCredsLabel, 260);
@@ -715,7 +827,7 @@ extern "C" void ui_Settings_screen_init(void)
     lv_label_set_text(ui_RSSITitle, "WiFi Signal:");
     lv_obj_set_style_text_color(ui_RSSITitle, lv_color_hex(0xFFFFFF), 0);
     lv_obj_set_x(ui_RSSITitle, -110);
-    lv_obj_set_y(ui_RSSITitle, -100);
+    lv_obj_set_y(ui_RSSITitle, -105);
     lv_obj_set_align(ui_RSSITitle, LV_ALIGN_CENTER);
     
     // RSSI bar
@@ -723,7 +835,7 @@ extern "C" void ui_Settings_screen_init(void)
     lv_obj_set_width(ui_RSSIBar, 120);
     lv_obj_set_height(ui_RSSIBar, 14);
     lv_obj_set_x(ui_RSSIBar, 20);
-    lv_obj_set_y(ui_RSSIBar, -100);
+    lv_obj_set_y(ui_RSSIBar, -105);
     lv_obj_set_align(ui_RSSIBar, LV_ALIGN_CENTER);
     lv_bar_set_range(ui_RSSIBar, 0, 100);
     lv_bar_set_value(ui_RSSIBar, 0, LV_ANIM_OFF);
@@ -738,15 +850,33 @@ extern "C" void ui_Settings_screen_init(void)
     lv_label_set_text(ui_RSSILabel, "--");
     lv_obj_set_style_text_color(ui_RSSILabel, lv_color_hex(0x808080), 0);
     lv_obj_set_x(ui_RSSILabel, 150);
-    lv_obj_set_y(ui_RSSILabel, -100);
+    lv_obj_set_y(ui_RSSILabel, -105);
     lv_obj_set_align(ui_RSSILabel, LV_ALIGN_CENTER);
+
+    // WiFi power: On / Power save / Off. Off is only offered here, not on the web page.
+    lv_obj_t *wifi_label = lv_label_create(ui_SettingsPanel);
+    lv_label_set_text(wifi_label, "WiFi:");
+    lv_obj_set_style_text_color(wifi_label, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_x(wifi_label, -155);
+    lv_obj_set_y(wifi_label, -55);
+    lv_obj_set_align(wifi_label, LV_ALIGN_CENTER);
+
+    ui_WifiDrop = lv_dropdown_create(ui_SettingsPanel);
+    lv_dropdown_set_options(ui_WifiDrop, "On\nPower save\nOff");
+    lv_obj_set_width(ui_WifiDrop, 150);
+    lv_obj_set_height(ui_WifiDrop, 32);
+    lv_obj_set_x(ui_WifiDrop, -40);
+    lv_obj_set_y(ui_WifiDrop, -55);
+    lv_obj_set_align(ui_WifiDrop, LV_ALIGN_CENTER);
+    lv_dropdown_set_selected(ui_WifiDrop, wifi_power_setting());
+    lv_obj_add_event_cb(ui_WifiDrop, wifi_drop_event_cb, LV_EVENT_VALUE_CHANGED, NULL);
     
     // Auto-scroll dropdown
     ui_AutoScrollLabel = lv_label_create(ui_SettingsPanel);
     lv_label_set_text(ui_AutoScrollLabel, "Auto-scroll:");
     lv_obj_set_style_text_color(ui_AutoScrollLabel, lv_color_hex(0xFFFFFF), 0);
     lv_obj_set_x(ui_AutoScrollLabel, -80);
-    lv_obj_set_y(ui_AutoScrollLabel, 20);
+    lv_obj_set_y(ui_AutoScrollLabel, 45);
     lv_obj_set_align(ui_AutoScrollLabel, LV_ALIGN_CENTER);
 
     ui_AutoScrollDrop = lv_dropdown_create(ui_SettingsPanel);
@@ -754,7 +884,7 @@ extern "C" void ui_Settings_screen_init(void)
     lv_obj_set_width(ui_AutoScrollDrop, 140);
     lv_obj_set_height(ui_AutoScrollDrop, 32);
     lv_obj_set_x(ui_AutoScrollDrop, 40);
-    lv_obj_set_y(ui_AutoScrollDrop, 20);
+    lv_obj_set_y(ui_AutoScrollDrop, 45);
     lv_obj_set_align(ui_AutoScrollDrop, LV_ALIGN_CENTER);
 
     // Set current selection from persisted value
@@ -791,7 +921,7 @@ extern "C" void ui_Settings_screen_init(void)
     lv_label_set_text(ui_ScreenOffLabel, "Screen Sleep:");
     lv_obj_set_style_text_color(ui_ScreenOffLabel, lv_color_hex(0xFFFFFF), 0);
     lv_obj_set_x(ui_ScreenOffLabel, -100);
-    lv_obj_set_y(ui_ScreenOffLabel, 80);
+    lv_obj_set_y(ui_ScreenOffLabel, 95);
     lv_obj_set_align(ui_ScreenOffLabel, LV_ALIGN_CENTER);
 
     ui_ScreenOffDrop = lv_dropdown_create(ui_SettingsPanel);
@@ -799,7 +929,7 @@ extern "C" void ui_Settings_screen_init(void)
     lv_obj_set_width(ui_ScreenOffDrop, 140);
     lv_obj_set_height(ui_ScreenOffDrop, 32);
     lv_obj_set_x(ui_ScreenOffDrop, 40);
-    lv_obj_set_y(ui_ScreenOffDrop, 80);
+    lv_obj_set_y(ui_ScreenOffDrop, 95);
     lv_obj_set_align(ui_ScreenOffDrop, LV_ALIGN_CENTER);
 
     // Set current selection from persisted value
