@@ -32,6 +32,7 @@
 #define UPDATE_MS             250UL
 #define TAP_SLOP_PX            15
 #define TAP_BOUNCE_MS          40
+#define TAP_GUARD_MS          300   // no taps right after the detail view opens or closes
 
 // ─── Colours ────────────────────────────────────────────────────────────────
 #define COL_OK_WASTE   lv_color_hex(0x30A46C)
@@ -64,8 +65,12 @@ typedef struct {
     int ncol;
     uint32_t last_update;
     lv_point_t press_pt;
-    bool press_ok;
+    bool tap_down;           // a finger is on the glass (bounce included)
+    bool tap_pending;        // released; acted on once it stays released
+    bool tap_moved;          // moved, or started inside the guard: not a tap
+    int tap_role;            // column the touch started on, or ROLE_DETAIL
     uint32_t last_release;
+    uint32_t tap_guard_until; // see TAP_GUARD_MS
     // Detail view
     lv_obj_t *det, *det_fill, *det_line, *det_pct, *det_vol, *det_chart;
     lv_chart_series_t* det_ser;
@@ -240,10 +245,25 @@ static void set_line_y(lv_obj_t* line, lv_point_t* pts, int x1, int x2, int y) {
 
 // ─── Touch ──────────────────────────────────────────────────────────────────
 // Columns and the detail view sit above the screen's swipe overlay, so they pass
-// presses and releases on to it; a release that barely moved is a tap.
+// presses and releases on to it. Touch panels bounce: one finger press can arrive
+// as several short presses. Presses less than TAP_BOUNCE_MS apart are one touch,
+// and a touch counts as a tap only once it has stayed released that long without
+// having moved, so the view never changes under a finger that is still down.
+static void tap_poll(TankScreen& s, uint32_t now) {
+    if (!s.tap_pending || s.tap_down || now - s.last_release < TAP_BOUNCE_MS) return;
+    s.tap_pending = false;
+    if (s.tap_moved) return;
+    if (s.tap_role == ROLE_DETAIL) s.det_close = true;
+    else s.det_open_col = s.tap_role;
+}
+
+static bool far_from_press(const TankScreen& s, const lv_point_t& p) {
+    return abs(p.x - s.press_pt.x) > TAP_SLOP_PX || abs(p.y - s.press_pt.y) > TAP_SLOP_PX;
+}
+
 static void touch_cb(lv_event_t* e) {
     lv_event_code_t code = lv_event_get_code(e);
-    if (code != LV_EVENT_PRESSED && code != LV_EVENT_RELEASED) return;
+    if (code != LV_EVENT_PRESSED && code != LV_EVENT_PRESSING && code != LV_EVENT_RELEASED) return;
     intptr_t ud = (intptr_t)lv_event_get_user_data(e);
     int n = (int)(ud >> 8), role = (int)(ud & 0xFF);
     if (n < 0 || n >= NUM_SCREENS) return;
@@ -252,15 +272,30 @@ static void touch_cb(lv_event_t* e) {
     lv_indev_t* indev = lv_indev_get_act();
     if (indev) lv_indev_get_point(indev, &p);
     uint32_t now = millis();
+    const bool guarded = (int32_t)(now - s.tap_guard_until) < 0;
     if (code == LV_EVENT_PRESSED) {
-        s.press_pt = p;
-        s.press_ok = (now - s.last_release) >= TAP_BOUNCE_MS;   // contact bounce isn't a new tap
-    } else {
-        s.last_release = now;
-        if (s.press_ok && abs(p.x - s.press_pt.x) <= TAP_SLOP_PX && abs(p.y - s.press_pt.y) <= TAP_SLOP_PX) {
-            if (role == ROLE_DETAIL) s.det_close = true;
-            else s.det_open_col = role;
+        tap_poll(s, now);   // an earlier touch that has already let go
+        const bool bounce = (s.tap_down || s.tap_pending) && now - s.last_release < TAP_BOUNCE_MS;
+        if (bounce) {
+            if (role != s.tap_role || far_from_press(s, p)) s.tap_moved = true;
+        } else {
+            s.press_pt = p;
+            s.tap_role = role;
+            s.tap_moved = guarded;
         }
+        s.tap_down = true;
+        s.tap_pending = false;
+    } else if (code == LV_EVENT_PRESSING) {
+        if (far_from_press(s, p)) s.tap_moved = true;
+        return;
+    } else {
+        if (far_from_press(s, p)) s.tap_moved = true;
+        s.last_release = now;
+        s.tap_down = false;
+        s.tap_pending = true;
+        // A touch that bounces on after the view changed keeps the guard up
+        // until it has really let go.
+        if (guarded) s.tap_guard_until = now + TAP_GUARD_MS;
     }
     if (s.swipe) lv_event_send(s.swipe, code, lv_event_get_param(e));
 }
@@ -274,7 +309,10 @@ static void make_touchable(lv_obj_t* obj, int n, int role) {
 // ─── Detail view ────────────────────────────────────────────────────────────
 static void detail_close(int n) {
     TankScreen& s = t[n];
-    if (s.det) lv_obj_del(s.det);
+    if (s.det) {
+        lv_obj_del(s.det);
+        s.tap_guard_until = millis() + TAP_GUARD_MS;
+    }
     s.det = s.det_fill = s.det_line = s.det_pct = s.det_vol = s.det_chart = NULL;
     s.det_ser = NULL;
     s.det_col = -1;
@@ -389,6 +427,7 @@ static void detail_open(int n, int ci) {
     s.det_opened = millis();
     detail_update(n);
     detail_chart_refresh(n, v);
+    s.tap_guard_until = millis() + TAP_GUARD_MS;
 }
 
 // ─── Main view ──────────────────────────────────────────────────────────────
@@ -482,6 +521,7 @@ void tank_display_update(int n) {
     if (n < 0 || n >= NUM_SCREENS || !t || !t[n].bg) return;
     TankScreen& s = t[n];
 
+    tap_poll(s, millis());
     if (s.det_close) { s.det_close = false; detail_close(n); }
     if (s.det_open_col >= 0) { int c = s.det_open_col; s.det_open_col = -1; detail_open(n, c); }
     if (s.det && millis() - s.det_opened > DETAIL_TIMEOUT_MS) detail_close(n);
