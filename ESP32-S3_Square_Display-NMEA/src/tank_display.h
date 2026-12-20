@@ -1,7 +1,7 @@
 #pragma once
-// tank_display.h — Tanks screen: one column per configured tank (1-6), with a
-// warning line and FULL / LOW badge. Tapping a column opens that tank with its
-// last 24 hours; tapping again (or 60 s) goes back.
+// tank_display.h — Tanks screen: one column per configured tank (1-6), grouped
+// water, fuel, waste, with warning and full / empty lines and badges. Tapping a
+// column opens that tank with its last 24 hours; tapping again (or 60 s) goes back.
 
 #ifdef __cplusplus
 extern "C" {

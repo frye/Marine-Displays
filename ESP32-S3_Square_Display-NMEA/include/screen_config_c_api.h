@@ -151,7 +151,8 @@ static inline void ais_set_hide_stationary_cfg(ScreenConfig* cfg, int on) {
 //   manual capacity  max[] read as 6 floats, in litres (0 = only what the tank sends)
 //   warning direction  quad_*_font_size, dual_*_font_size (TANK_WARN_*)
 // The direction values don't overlap the font sizes (0-4) those fields hold
-// on other screens. Names are kept separately (tank_data.h).
+// on other screens. Names and full / empty levels are kept separately
+// (tank_data.h), so they can't change how another display type looks.
 #define TANK_SLOTS       6
 #define TANK_WARN_AUTO   0x00   // from the fluid type: waste water high, fuel / water low
 #define TANK_WARN_HIGH   0x10

@@ -62,5 +62,8 @@ bool        tank_type_warns_high(uint8_t type);
 // Tank names for a Tanks screen, kept in NVS. "" = use the default name.
 const char* tank_name_get(int screen, int slot);
 void        tank_names_set(int screen, const String names[6]);
+// Full / empty level per tank in % (0 = default for the fluid), kept in NVS.
+uint8_t     tank_alarm_get(int screen, int slot);
+void        tank_alarms_set(int screen, const uint8_t levels[6]);
 // Name to show: the user's name, or e.g. "BLACK 2"
 String      tank_display_name(int screen, int slot, const char* path);

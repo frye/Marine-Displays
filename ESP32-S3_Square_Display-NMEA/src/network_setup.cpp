@@ -2038,7 +2038,7 @@ void handle_gauges_screen() {
     html += "<h4>Tanks Settings</h4>";
     html += "<p style='color:#888;font-size:0.9em;margin:0 0 8px'>Tank levels from PGN 127505, picked by fluid type and instance, so two tanks of the same type each get their own column. "
             "Only the tanks chosen here are shown (up to 6). Tap a tank on the display to see its last 24 hours. "
-            "Waste tanks warn when the level reaches the warning level, fuel and water when it drops to it. "
+            "Water is shown first in blue, then fuel in yellow, then waste in green. Waste tanks warn as they fill up, fuel and water as they run low. "
             "Capacity is only needed if the tank doesn't send its own.</p>";
     html += "<div style='margin-bottom:8px;'><label>Background Color: <input name='tank_bg_color_" + String(s) + "' type='color' value='" + String(screen_configs[s].number_bg_color[0] ? screen_configs[s].number_bg_color : "#000000") + "'></label></div>";
     uint8_t seen_t[TANK_MAX_SEEN], seen_i[TANK_MAX_SEEN];
@@ -2047,7 +2047,7 @@ void handle_gauges_screen() {
     if (seen_n == 0) html += "No tanks heard on the network since the display started. You can still choose a fluid type and instance below.";
     else html += "Tanks heard on the network are listed first.";
     html += "</p>";
-    html += "<table style='border-collapse:collapse;font-size:0.9em'><tr><th>#</th><th>Tank</th><th>Name</th><th>Warn when</th><th>Warning %</th><th>Capacity (L)</th></tr>";
+    html += "<table style='border-collapse:collapse;font-size:0.9em'><tr><th>#</th><th>Tank</th><th>Name</th><th>Warn when</th><th>Warning %</th><th>Full / empty %</th><th>Capacity (L)</th></tr>";
     for (int i = 0; i < TANK_SLOTS; i++) {
         const String sfx = String(s) + "_" + String(i);
         const String cur = String(tank_slot_path(&tc, i));
@@ -2090,12 +2090,14 @@ void handle_gauges_screen() {
         html += "</select></td>";
         const float w = tank_slot_warn_pct(&tc, i);
         html += "<td><input type='number' min='0' max='99' step='1' name='tank_warn_" + sfx + "' placeholder='auto' value='" + String(w >= 1 && w <= 99 ? String((int)lroundf(w)) : String("")) + "' style='width:60px'></td>";
+        const int a = was_tanks ? tank_alarm_get(s, i) : 0;
+        html += "<td><input type='number' min='0' max='99' step='1' name='tank_alarm_" + sfx + "' placeholder='auto' value='" + String(a >= 1 && a <= 99 ? String(a) : String("")) + "' style='width:60px'></td>";
         const float cap = tank_slot_capacity_l(&tc, i);
         html += "<td><input type='number' min='0' step='any' name='tank_cap_" + sfx + "' placeholder='from tank' value='" + String(cap > 0 && cap < 1e6f ? String(cap, 0) : String("")) + "' style='width:80px'></td></tr>";
         flushHtml();
     }
     html += "</table>";
-    html += "<p style='color:#888;font-size:0.85em'>Warning % left blank: 80% for waste tanks, 25% for fuel and water. Auto warns when full for gray and black water, when low for everything else.</p>";
+    html += "<p style='color:#888;font-size:0.85em'>The bar turns orange at the warning level and red at the full or empty level. Left blank: waste tanks warn at 80% and are full at 90%, fuel and water warn at 25% and are empty at 10%. Auto warns when full for gray and black water, when low for everything else.</p>";
     } // end displayType == DISPLAY_TYPE_TANKS
     flushHtml();
 
@@ -2378,6 +2380,7 @@ void handle_save_gauges() {
                             screen_configs[s].number_bg_color[7] = '\0';
                         }
                         String names[TANK_SLOTS];
+                        uint8_t alarms[TANK_SLOTS] = {};
                         for (int i = 0; i < TANK_SLOTS; i++) {
                             const String sfx = String(s) + "_" + String(i);
                             String src = config_server.arg("tank_src_" + sfx);
@@ -2393,6 +2396,10 @@ void handle_save_gauges() {
                             wv.trim();
                             float w = wv.length() ? wv.toFloat() : 0;
                             tank_set_warn_pct(&screen_configs[s], i, (w >= 1 && w <= 99) ? w : 0);
+                            String av = config_server.arg("tank_alarm_" + sfx);
+                            av.trim();
+                            int a = av.length() ? av.toInt() : 0;
+                            alarms[i] = (a >= 1 && a <= 99) ? (uint8_t)a : 0;
                             String cv = config_server.arg("tank_cap_" + sfx);
                             cv.trim();
                             float cap = cv.length() ? cv.toFloat() : 0;
@@ -2400,6 +2407,7 @@ void handle_save_gauges() {
                             names[i] = config_server.arg("tank_name_" + sfx);
                         }
                         tank_names_set(s, names);
+                        tank_alarms_set(s, alarms);
                     }
 
                     // Save quad display settings (TL, TR, BL, BR)

@@ -207,6 +207,42 @@ void tank_names_set(int screen, const String names[TANK_SLOTS]) {
     p.end();
 }
 
+// ── Full / empty levels ─────────────────────────────────────────────────────
+// Same namespace, one 6-byte key per screen ("a0".."a4").
+static uint8_t (*g_alarms)[TANK_SLOTS] = nullptr;
+
+static void load_alarms() {
+    if (g_alarms) return;
+    g_alarms = new uint8_t[NUM_SCREENS][TANK_SLOTS]();
+    Preferences p;
+    if (!p.begin(NAMES_NS, true)) return;
+    for (int s = 0; s < NUM_SCREENS; s++) {
+        String key = "a" + String(s);
+        if (p.getBytesLength(key.c_str()) == TANK_SLOTS) p.getBytes(key.c_str(), g_alarms[s], TANK_SLOTS);
+    }
+    p.end();
+}
+
+uint8_t tank_alarm_get(int screen, int slot) {
+    if (screen < 0 || screen >= NUM_SCREENS || slot < 0 || slot >= TANK_SLOTS) return 0;
+    load_alarms();
+    uint8_t v = g_alarms[screen][slot];
+    return v <= 99 ? v : 0;
+}
+
+void tank_alarms_set(int screen, const uint8_t levels[TANK_SLOTS]) {
+    if (screen < 0 || screen >= NUM_SCREENS) return;
+    load_alarms();
+    uint8_t v[TANK_SLOTS];
+    for (int i = 0; i < TANK_SLOTS; i++) v[i] = levels[i] <= 99 ? levels[i] : 0;
+    if (memcmp(v, g_alarms[screen], TANK_SLOTS) == 0) return;
+    memcpy(g_alarms[screen], v, TANK_SLOTS);
+    Preferences p;
+    if (!p.begin(NAMES_NS, false)) return;
+    p.putBytes(("a" + String(screen)).c_str(), v, TANK_SLOTS);
+    p.end();
+}
+
 String tank_display_name(int screen, int slot, const char* path) {
     const char* n = tank_name_get(screen, slot);
     if (n[0]) return String(n);

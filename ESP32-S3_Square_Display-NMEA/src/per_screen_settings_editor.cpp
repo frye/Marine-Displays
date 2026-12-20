@@ -34,7 +34,8 @@ enum class ValueType : uint8_t {
     BitFlag,
     UInt8,
     Int,
-    Float
+    Float,
+    TankAlarm   // full / empty level, kept outside ScreenConfig (tank_data.h)
 };
 
 enum class ActionKind : uint8_t {
@@ -76,6 +77,7 @@ struct ScreenDraft {
     ScreenConfig config;
     String labels[4];
     String gauge_paths[2];
+    uint8_t tank_alarms[TANK_SLOTS];
 };
 
 static lv_obj_t *s_editor = nullptr;
@@ -189,6 +191,7 @@ static String read_string(const FieldAction &action) {
 }
 
 static int32_t read_integer(const FieldAction &action) {
+    if (action.type == ValueType::TankAlarm) return s_draft.tank_alarms[action.index];
     const uint8_t *base = reinterpret_cast<const uint8_t *>(&s_draft.config) + action.offset;
     if (action.type == ValueType::BitFlag) {
         uint8_t value;
@@ -213,6 +216,10 @@ static float read_float(const FieldAction &action) {
 }
 
 static void write_integer(const FieldAction &action, int32_t value) {
+    if (action.type == ValueType::TankAlarm) {
+        s_draft.tank_alarms[action.index] = (value >= 1 && value <= 99) ? static_cast<uint8_t>(value) : 0;
+        return;
+    }
     uint8_t *destination = reinterpret_cast<uint8_t *>(&s_draft.config) + action.offset;
     if (action.type == ValueType::BitFlag) {
         uint8_t current;
@@ -587,6 +594,8 @@ static std::vector<FieldAction> build_setup_fields() {
                 add_number_choice(dir, "Low", TANK_WARN_LOW);
                 snprintf(label, sizeof(label), "Tank %d warning %% (0 = auto)", i + 1);
                 add_action(label, offsetof(ScreenConfig, min) + i * sizeof(float), ValueType::Float, fields);
+                snprintf(label, sizeof(label), "Tank %d full/empty %% (0 = auto)", i + 1);
+                add_action(label, 0, ValueType::TankAlarm, fields, false, false, i);
                 snprintf(label, sizeof(label), "Tank %d capacity L (0 = from tank)", i + 1);
                 add_action(label, offsetof(ScreenConfig, max) + i * sizeof(float), ValueType::Float, fields);
             }
@@ -740,10 +749,13 @@ static void apply_choice(FieldAction &action, const Choice &choice) {
                 memcpy(tank_slot_path(&s_draft.config, i), tank_slot_path(&s_original.config, i), 128);
                 *tank_slot_warn_dir(&s_draft.config, i) = *tank_slot_warn_dir(&s_original.config, i);
                 tank_set_warn_pct(&s_draft.config, i, tank_slot_warn_pct(&s_original.config, i));
+                s_draft.tank_alarms[i] = s_original.tank_alarms[i];
                 tank_set_capacity_l(&s_draft.config, i, tank_slot_capacity_l(&s_original.config, i));
             }
-            if (choice.number == DISPLAY_TYPE_TANKS && s_original.config.display_type != DISPLAY_TYPE_TANKS)
+            if (choice.number == DISPLAY_TYPE_TANKS && s_original.config.display_type != DISPLAY_TYPE_TANKS) {
                 tank_cfg_reset(&s_draft.config);
+                memset(s_draft.tank_alarms, 0, sizeof(s_draft.tank_alarms));
+            }
         }
     }
 }
@@ -841,12 +853,14 @@ static void finish_keyboard(bool save) {
                 return;
             }
             write_float(action, value);
-        } else if (action.type == ValueType::UInt8 || action.type == ValueType::Int) {
+        } else if (action.type == ValueType::UInt8 || action.type == ValueType::Int ||
+                   action.type == ValueType::TankAlarm) {
             char *end = nullptr;
             const long value = strtol(input.c_str(), &end, 10);
             if (end == input.c_str() || *end != '\0' ||
                 (action.type == ValueType::Int && action.label.indexOf("angle") >= 0 &&
-                 (value < -360 || value > 360))) {
+                 (value < -360 || value > 360)) ||
+                (action.type == ValueType::TankAlarm && (value < 0 || value > 99))) {
                 lv_textarea_set_placeholder_text(s_textarea, "Enter a valid value");
                 return;
             }
@@ -901,7 +915,7 @@ static void open_keyboard(FieldAction *action) {
     lv_obj_set_pos(keyboard, 16, 104);
     lv_keyboard_set_textarea(keyboard, s_textarea);
     bool numeric = action->type == ValueType::UInt8 || action->type == ValueType::Int ||
-                   action->type == ValueType::Float;
+                   action->type == ValueType::Float || action->type == ValueType::TankAlarm;
     lv_keyboard_set_mode(keyboard, numeric ? LV_KEYBOARD_MODE_NUMBER : LV_KEYBOARD_MODE_TEXT_LOWER);
 
     lv_obj_t *cancel = lv_btn_create(s_modal);
@@ -1182,6 +1196,7 @@ static void save_and_return() {
             result == ScreenSettingsSave::RecoveryFailed ? "Storage recovery failed" : "Save failed - retry Save");
         return;
     }
+    if (s_draft.config.display_type == DISPLAY_TYPE_TANKS) tank_alarms_set(s_screen, s_draft.tank_alarms);
     return_to_screen(true);
 }
 
@@ -1263,7 +1278,7 @@ static bool has_unsaved_changes() {
         if (s_draft.labels[i] != s_original.labels[i]) return true;
     for (int i = 0; i < 2; ++i)
         if (s_draft.gauge_paths[i] != s_original.gauge_paths[i]) return true;
-    return false;
+    return memcmp(s_draft.tank_alarms, s_original.tank_alarms, sizeof(s_draft.tank_alarms)) != 0;
 }
 
 static void cancel_request() {
@@ -1326,6 +1341,8 @@ extern "C" void ui_screen_settings_editor_open(int screen_num) {
     s_original.gauge_paths[1] = s_draft.gauge_paths[1];
     for (int slot = 0; slot < 4; ++slot)
         s_original.labels[slot] = s_draft.labels[slot] = get_custom_label(s_screen, slot);
+    for (int i = 0; i < TANK_SLOTS; ++i)
+        s_original.tank_alarms[i] = s_draft.tank_alarms[i] = tank_alarm_get(s_screen, i);
     s_step = 0;
     s_subpage = false;
     render();

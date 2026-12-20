@@ -14,7 +14,7 @@ It features:
 - Touch and non Touch options
 - Number display with different display options, Single large display, Dual screen, Quad Screen
 - Anchor watch display
-- Tanks display: one column per tank (up to 6), picked by fluid type and instance, so two black water tanks each get their own column. A dashed line marks the warning level; waste tanks show FULL at or above it, fuel and water show LOW at or below it. Tap a tank to see its last 24 hours.
+- Tanks display: one column per tank (up to 6), picked by fluid type and instance, so two black water tanks each get their own column. Water tanks come first in blue, then fuel in yellow, then waste in green. Each tank has its own warning level (orange) and full or empty level (red). Tap a tank to see its last 24 hours.
 - Custom per-screen display labels (override the default field description shown on screen)
 - Dual Gauge, Guage with added number display (Wind instrument style)
 - Graph display with the option for an additional data source & data retained while device is powered
@@ -41,8 +41,15 @@ Each tank is a fluid type and an instance number from PGN 127505; tanks heard
 on the network are listed first with their current level. Only the tanks you
 pick are shown, and the columns get narrower as you add more.
 
-- Warning level: blank uses 80% for gray and black water and 25% for fuel and
-  water. "Warn when" Auto follows the fluid type; Full or Low overrides it.
+- Columns are grouped by fluid: water (and live well) in blue, then fuel
+  (diesel, gasoline and oil) in yellow, then gray and black water in green.
+  Tanks of the same kind keep the order you picked them in.
+- Each tank has two levels. At the warning level the bar turns orange with a
+  HIGH or LOW badge; at the full or empty level it turns red with FULL or EMPTY.
+  Dashed lines mark both, white for the warning and red for full or empty.
+- Blank levels use 80% warning and 90% full for gray and black water, and 25%
+  warning and 10% empty for fuel and water. "Warn when" Auto follows the fluid
+  type; Full or Low overrides it.
 - Volume shows under each tank when the tank sends its capacity, or when you
   enter one in litres.
 - A tank with no update for 30 seconds shows `--` and a grey fill.

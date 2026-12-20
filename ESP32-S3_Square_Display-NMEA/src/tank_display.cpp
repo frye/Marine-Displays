@@ -36,9 +36,10 @@
 #define TAP_AFTER_DRAG_MS     150   // a touch this soon after a drag is still that drag
 
 // ─── Colours ────────────────────────────────────────────────────────────────
-#define COL_OK_WASTE   lv_color_hex(0x30A46C)
-#define COL_OK_SUPPLY  lv_color_hex(0x3B9EFF)
-#define COL_WARN       lv_color_hex(0xF5A524)
+#define COL_WATER      lv_color_hex(0x3B9EFF)
+#define COL_FUEL       lv_color_hex(0xFFD60A)
+#define COL_WASTE      lv_color_hex(0x30A46C)
+#define COL_WARN       lv_color_hex(0xF76B15)
 #define COL_ALARM      lv_color_hex(0xE5484D)
 #define COL_STALE      lv_color_hex(0x555555)
 #define COL_FRAME_BG   lv_color_hex(0x111111)
@@ -52,8 +53,8 @@ enum TankState : int8_t { ST_NONE = -1, ST_STALE, ST_OK, ST_WARN, ST_ALARM };
 typedef struct {
     int slot;
     int x, w;
-    lv_obj_t *frame, *fill, *line, *pct, *name, *vol, *badge, *hit;
-    lv_point_t line_pts[2];
+    lv_obj_t *frame, *fill, *line, *aline, *pct, *name, *vol, *badge, *hit;
+    lv_point_t line_pts[2], aline_pts[2];
     int last_fill_px;        // -1 = not drawn yet
     int8_t last_state;
     char last_pct[8], last_vol[24];
@@ -74,9 +75,9 @@ typedef struct {
     uint32_t tap_guard_until; // see TAP_GUARD_MS
     uint32_t drag_end;       // last release of a touch that moved, see TAP_AFTER_DRAG_MS
     // Detail view
-    lv_obj_t *det, *det_fill, *det_line, *det_pct, *det_vol, *det_chart;
+    lv_obj_t *det, *det_fill, *det_line, *det_aline, *det_pct, *det_vol, *det_chart;
     lv_chart_series_t* det_ser;
-    lv_point_t det_line_pts[2];
+    lv_point_t det_line_pts[2], det_aline_pts[2];
     int det_col;
     bool det_close;          // close on the next update (not inside the event)
     int det_open_col;        // open on the next update, -1 = none
@@ -158,9 +159,28 @@ static void set_text(lv_obj_t* l, char* last, size_t n, const char* txt) {
 }
 
 // ─── Tank settings for a slot ───────────────────────────────────────────────
+// Columns are grouped water, fuel, waste, each with its own bar colour.
+enum TankGroup : uint8_t { GRP_WATER, GRP_FUEL, GRP_WASTE };
+
+static TankGroup tank_group(uint8_t type) {
+    switch (type) {
+        case TANK_FUEL: case TANK_GASOLINE: case TANK_OIL: return GRP_FUEL;
+        case TANK_GRAY: case TANK_BLACK:                  return GRP_WASTE;
+        default:                                          return GRP_WATER;   // water, live well
+    }
+}
+
+static TankGroup slot_group(ScreenConfig* cfg, int slot) {
+    uint8_t type = TANK_WATER;
+    tank_parse_path(tank_slot_path(cfg, slot), &type, NULL);
+    return tank_group(type);
+}
+
 typedef struct {
-    bool warn_high;      // waste: warn when full; supply: warn when low
-    float warn_pct;
+    bool warn_high;      // waste: warn when filling up; supply: warn when running low
+    float warn_pct;      // orange from here
+    float alarm_pct;     // red from here: full, or empty
+    TankGroup group;
     float capacity_m3;   // NAN = unknown
     TankReading r;
     bool stale;
@@ -172,10 +192,15 @@ static SlotView read_slot(int n, int slot) {
     memset(&v, 0, sizeof(v));
     const char* path = tank_slot_path(cfg, slot);
     tank_data_get(path, &v.r);
+    uint8_t type = TANK_WATER;
+    tank_parse_path(path, &type, NULL);
+    v.group = tank_group(type);
     uint8_t dir = *tank_slot_warn_dir(cfg, slot);
-    v.warn_high = dir == TANK_WARN_HIGH || (dir != TANK_WARN_LOW && tank_type_warns_high(v.r.type));
+    v.warn_high = dir == TANK_WARN_HIGH || (dir != TANK_WARN_LOW && tank_type_warns_high(type));
     float w = tank_slot_warn_pct(cfg, slot);
     v.warn_pct = (w >= 1.0f && w <= 99.0f) ? w : (v.warn_high ? 80.0f : 25.0f);
+    int a = tank_alarm_get(n, slot);
+    v.alarm_pct = (a >= 1 && a <= 99) ? (float)a : (v.warn_high ? 90.0f : 10.0f);
     v.capacity_m3 = v.r.capacity_m3;
     float man_l = tank_slot_capacity_l(cfg, slot);
     if (isnan(v.capacity_m3) && man_l > 0 && man_l < 1e6f) v.capacity_m3 = man_l / 1000.0f;
@@ -183,24 +208,34 @@ static SlotView read_slot(int n, int slot) {
     return v;
 }
 
+// Compared with the whole percent on screen, so the colour always matches the number
 static int8_t slot_state(const SlotView& v) {
     if (v.stale) return ST_STALE;
-    float p = constrain(v.r.level, 0.0f, 1.0f) * 100.0f;
+    float p = lroundf(constrain(v.r.level, 0.0f, 1.0f) * 100.0f);
     if (v.warn_high) {
-        if (p >= fmaxf(90.0f, v.warn_pct)) return ST_ALARM;
+        if (p >= v.alarm_pct) return ST_ALARM;
         return p >= v.warn_pct ? ST_WARN : ST_OK;
     }
-    if (p <= fminf(10.0f, v.warn_pct)) return ST_ALARM;
+    if (p <= v.alarm_pct) return ST_ALARM;
     return p <= v.warn_pct ? ST_WARN : ST_OK;
 }
 
-static lv_color_t state_color(int8_t st, bool warn_high) {
+static lv_color_t state_color(int8_t st, TankGroup group) {
     switch (st) {
         case ST_ALARM: return COL_ALARM;
         case ST_WARN:  return COL_WARN;
-        case ST_OK:    return warn_high ? COL_OK_WASTE : COL_OK_SUPPLY;
+        case ST_OK:    return group == GRP_FUEL ? COL_FUEL : group == GRP_WASTE ? COL_WASTE : COL_WATER;
         default:       return COL_STALE;
     }
+}
+
+static const char* badge_text(int8_t st, bool warn_high) {
+    if (st == ST_ALARM) return warn_high ? "FULL" : "EMPTY";
+    return warn_high ? "HIGH" : "LOW";
+}
+
+static int level_y(int y, int h, float pct) {
+    return y + (int)lroundf(h * (1.0f - pct / 100.0f));
 }
 
 static void pct_text(const SlotView& v, char* out, size_t n) {
@@ -317,7 +352,7 @@ static void detail_close(int n) {
         lv_obj_del(s.det);
         s.tap_guard_until = millis() + TAP_GUARD_MS;
     }
-    s.det = s.det_fill = s.det_line = s.det_pct = s.det_vol = s.det_chart = NULL;
+    s.det = s.det_fill = s.det_line = s.det_aline = s.det_pct = s.det_vol = s.det_chart = NULL;
     s.det_ser = NULL;
     s.det_col = -1;
 }
@@ -345,7 +380,7 @@ static void detail_update(int n) {
     if (!s.det || s.det_col < 0) return;
     SlotView v = read_slot(n, s.col[s.det_col].slot);
     int8_t st = slot_state(v);
-    lv_color_t col = state_color(st, v.warn_high);
+    lv_color_t col = state_color(st, v.group);
     int px = fill_px(v, DET_TANK_H);
     if (px != s.det_last_fill_px || st != s.det_last_state) {
         place_fill(s.det_fill, DET_TANK_X, DET_TANK_Y, DET_TANK_W, DET_TANK_H, px);
@@ -411,10 +446,14 @@ static void detail_open(int n, int ci) {
     s.det_ser = lv_chart_add_series(s.det_chart, COL_TEXT_DIM, LV_CHART_AXIS_PRIMARY_Y);
     lv_chart_set_all_value(s.det_chart, s.det_ser, LV_CHART_POINT_NONE);
 
-    int wy = DET_TANK_Y + (int)lroundf(DET_TANK_H * (1.0f - v.warn_pct / 100.0f));
     s.det_line = make_dashed_line(s.det, s.det_line_pts);
-    set_line_y(s.det_line, s.det_line_pts, DET_TANK_X - 4, DET_CHART_X + DET_CHART_W, wy);
-    lv_obj_set_style_line_color(s.det_line, COL_ALARM, 0);
+    set_line_y(s.det_line, s.det_line_pts, DET_TANK_X - 4, DET_CHART_X + DET_CHART_W,
+               level_y(DET_TANK_Y, DET_TANK_H, v.warn_pct));
+    lv_obj_set_style_line_color(s.det_line, COL_WARN, 0);
+    s.det_aline = make_dashed_line(s.det, s.det_aline_pts);
+    set_line_y(s.det_aline, s.det_aline_pts, DET_TANK_X - 4, DET_CHART_X + DET_CHART_W,
+               level_y(DET_TANK_Y, DET_TANK_H, v.alarm_pct));
+    lv_obj_set_style_line_color(s.det_aline, COL_ALARM, 0);
 
     lv_obj_t* l = make_label(s.det, &inter_16, COL_TEXT_DIM, "-24 h");
     lv_obj_set_pos(l, DET_CHART_X, DET_TANK_Y + DET_TANK_H + 8);
@@ -449,8 +488,10 @@ void tank_display_create(int n) {
 
     int slots[TANK_SLOTS];
     s.ncol = 0;
-    for (int i = 0; i < TANK_SLOTS; i++)
-        if (tank_parse_path(tank_slot_path(cfg, i), NULL, NULL)) slots[s.ncol++] = i;
+    for (int g = GRP_WATER; g <= GRP_WASTE; g++)
+        for (int i = 0; i < TANK_SLOTS; i++)
+            if (tank_parse_path(tank_slot_path(cfg, i), NULL, NULL) && slot_group(cfg, i) == g)
+                slots[s.ncol++] = i;
 
     if (s.ncol == 0) {
         lv_obj_t* l = make_label(s.bg, &inter_24, COL_TEXT_DIM, "No tanks set up.\nChoose them in the\nweb settings.");
@@ -474,13 +515,16 @@ void tank_display_create(int n) {
         c.frame = make_box(s.bg, c.x, COL_Y, w, COL_H, COL_FRAME_BG, 12, 2, COL_FRAME);
         c.fill  = make_box(s.bg, c.x, COL_Y, w, 1, COL_STALE, 9, 0, COL_FRAME);
         c.line  = make_dashed_line(s.bg, c.line_pts);
+        c.aline = make_dashed_line(s.bg, c.aline_pts);
+        lv_obj_set_style_line_color(c.aline, COL_ALARM, 0);
         c.pct   = make_centered_label(s.bg, pct_font, lv_color_white(), c.x + w / 2, pct_y, w + gap, "--");
         c.name  = make_centered_label(s.bg, name_font, lv_color_hex(0xCCCCCC), c.x + w / 2,
                                       COL_Y + COL_H + 10, w + gap - 4, tank_display_name(n, c.slot, path).c_str());
         c.vol   = nc <= 4 ? make_centered_label(s.bg, &inter_16, COL_TEXT_DIM, c.x + w / 2,
                                                 COL_Y + COL_H + (nc <= 2 ? 42 : 34), w + gap - 4, "") : NULL;
-        // FULL / LOW badge across the middle of the column
-        c.badge = make_box(s.bg, c.x + 6, COL_Y + COL_H / 2 - 18, w - 12, 32, lv_color_black(), 6, 0, COL_FRAME);
+        // HIGH / FULL or LOW / EMPTY badge across the middle of the column
+        const int bi = nc > 4 ? 1 : 6;   // "EMPTY" only just fits a narrow column
+        c.badge = make_box(s.bg, c.x + bi, COL_Y + COL_H / 2 - 18, w - 2 * bi, 32, lv_color_black(), 6, 0, COL_FRAME);
         lv_obj_set_style_bg_opa(c.badge, LV_OPA_60, 0);
         lv_obj_t* bl = make_label(c.badge, nc > 4 ? &inter_16 : &inter_24, lv_color_white(), "FULL");
         lv_obj_center(bl);
@@ -543,12 +587,12 @@ void tank_display_update(int n) {
         int px = fill_px(v, COL_H);
         if (px != c.last_fill_px || st != c.last_state) {
             place_fill(c.fill, c.x, COL_Y, c.w, COL_H, px);
-            lv_obj_set_style_bg_color(c.fill, state_color(st, v.warn_high), 0);
-            int wy = COL_Y + (int)lroundf(COL_H * (1.0f - v.warn_pct / 100.0f));
-            set_line_y(c.line, c.line_pts, c.x - 4, c.x + c.w + 4, wy);
+            lv_obj_set_style_bg_color(c.fill, state_color(st, v.group), 0);
+            set_line_y(c.line, c.line_pts, c.x - 4, c.x + c.w + 4, level_y(COL_Y, COL_H, v.warn_pct));
+            set_line_y(c.aline, c.aline_pts, c.x - 4, c.x + c.w + 4, level_y(COL_Y, COL_H, v.alarm_pct));
             bool badge = st == ST_WARN || st == ST_ALARM;
             if (badge) {
-                lv_label_set_text(lv_obj_get_child(c.badge, 0), v.warn_high ? "FULL" : "LOW");
+                lv_label_set_text(lv_obj_get_child(c.badge, 0), badge_text(st, v.warn_high));
                 lv_obj_clear_flag(c.badge, LV_OBJ_FLAG_HIDDEN);
             } else {
                 lv_obj_add_flag(c.badge, LV_OBJ_FLAG_HIDDEN);
