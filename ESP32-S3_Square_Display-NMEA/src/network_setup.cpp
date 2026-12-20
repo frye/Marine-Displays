@@ -4263,8 +4263,12 @@ static void ota_backlight(bool on) {
 }
 LV_FONT_DECLARE(inter_24);
 LV_FONT_DECLARE(inter_48);
-static OtaDisplay ota_display({&inter_24, &inter_48, lv_color_black(), lv_color_white(), 30},
-                              nullptr, nullptr, ota_backlight);
+static OtaDisplay ota_display({&inter_24, &inter_48, lv_color_black(), lv_color_white(), 50},
+                              nullptr, nullptr, ota_backlight,
+                              {"Firmware update in progress",
+                               "The screen will go completely dark during the update. "
+                               "The display will restart by itself when it's done.",
+                               400});
 static bool ota_display_ready = false;
 
 bool firmware_upgrade_in_progress() { return ota_display.busy(); }

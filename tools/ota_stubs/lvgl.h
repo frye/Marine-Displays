@@ -7,7 +7,8 @@ struct lv_obj_t {
     std::vector<lv_obj_t*> children;
     std::string text;
     const struct lv_font_t* font = nullptr;
-    int color = -1, y = 0;
+    int color = -1, y = 0, width = 0;
+    bool wrap = false;
     bool hidden = false;
 };
 struct lv_font_t {};
@@ -21,7 +22,7 @@ inline bool fail_allocation = false;
 inline std::vector<std::string> calls;
 
 enum { LV_OBJ_FLAG_HIDDEN, LV_OBJ_FLAG_SCROLLABLE, LV_OPA_COVER,
-       LV_TEXT_ALIGN_CENTER, LV_ALIGN_CENTER };
+       LV_TEXT_ALIGN_CENTER, LV_ALIGN_CENTER, LV_LABEL_LONG_WRAP };
 
 inline lv_obj_t* lv_scr_act() { return active_screen; }
 inline lv_obj_t* lv_layer_top() { return &top_layer; }
@@ -47,6 +48,8 @@ inline void lv_obj_set_style_text_color(lv_obj_t* obj, int color, int) { obj->co
 inline void lv_obj_set_style_text_align(lv_obj_t*, int, int) {}
 inline void lv_obj_align(lv_obj_t* obj, int, int, int y) { obj->y = y; }
 inline void lv_label_set_text(lv_obj_t* obj, const char* text) { obj->text = text; }
+inline void lv_label_set_long_mode(lv_obj_t* obj, int mode) { obj->wrap = mode == LV_LABEL_LONG_WRAP; }
+inline void lv_obj_set_width(lv_obj_t* obj, int width) { obj->width = width; }
 inline bool lv_obj_has_flag(lv_obj_t* obj, int) { return obj->hidden; }
 inline void lv_obj_add_flag(lv_obj_t* obj, int flag) {
     if (flag == LV_OBJ_FLAG_HIDDEN) obj->hidden = true;
