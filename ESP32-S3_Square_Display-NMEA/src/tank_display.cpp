@@ -33,6 +33,7 @@
 #define TAP_SLOP_PX            15
 #define TAP_BOUNCE_MS          40
 #define TAP_GUARD_MS          300   // no taps right after the detail view opens or closes
+#define TAP_AFTER_DRAG_MS     150   // a touch this soon after a drag is still that drag
 
 // ─── Colours ────────────────────────────────────────────────────────────────
 #define COL_OK_WASTE   lv_color_hex(0x30A46C)
@@ -71,6 +72,7 @@ typedef struct {
     int tap_role;            // column the touch started on, or ROLE_DETAIL
     uint32_t last_release;
     uint32_t tap_guard_until; // see TAP_GUARD_MS
+    uint32_t drag_end;       // last release of a touch that moved, see TAP_AFTER_DRAG_MS
     // Detail view
     lv_obj_t *det, *det_fill, *det_line, *det_pct, *det_vol, *det_chart;
     lv_chart_series_t* det_ser;
@@ -252,7 +254,7 @@ static void set_line_y(lv_obj_t* line, lv_point_t* pts, int x1, int x2, int y) {
 static void tap_poll(TankScreen& s, uint32_t now) {
     if (!s.tap_pending || s.tap_down || now - s.last_release < TAP_BOUNCE_MS) return;
     s.tap_pending = false;
-    if (s.tap_moved) return;
+    if (s.tap_moved) { s.drag_end = s.last_release; return; }
     if (s.tap_role == ROLE_DETAIL) s.det_close = true;
     else s.det_open_col = s.tap_role;
 }
@@ -281,7 +283,9 @@ static void touch_cb(lv_event_t* e) {
         } else {
             s.press_pt = p;
             s.tap_role = role;
-            s.tap_moved = guarded;
+            // A stall in the touch reads can split one swipe into several
+            // touches; the later pieces must not count as taps.
+            s.tap_moved = guarded || (s.drag_end && now - s.drag_end < TAP_AFTER_DRAG_MS);
         }
         s.tap_down = true;
         s.tap_pending = false;
