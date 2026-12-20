@@ -2093,7 +2093,9 @@ void handle_gauges_screen() {
         const int a = was_tanks ? tank_alarm_get(s, i) : 0;
         html += "<td><input type='number' min='0' max='99' step='1' name='tank_alarm_" + sfx + "' placeholder='auto' value='" + String(a >= 1 && a <= 99 ? String(a) : String("")) + "' style='width:60px'></td>";
         const float cap = tank_slot_capacity_l(&tc, i);
-        html += "<td><input type='number' min='0' step='any' name='tank_cap_" + sfx + "' placeholder='from tank' value='" + String(cap > 0 && cap < 1e6f ? String(cap, 0) : String("")) + "' style='width:80px'></td></tr>";
+        char cap_txt[16] = "";
+        if (cap > 0 && cap < 1e6f) snprintf(cap_txt, sizeof(cap_txt), "%.7g", cap);  // keeps fractions
+        html += "<td><input type='number' min='0' step='any' name='tank_cap_" + sfx + "' placeholder='from tank' value='" + String(cap_txt) + "' style='width:80px'></td></tr>";
         flushHtml();
     }
     html += "</table>";

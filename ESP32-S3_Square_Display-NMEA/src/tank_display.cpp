@@ -607,8 +607,12 @@ void tank_display_update(int n) {
     TankScreen& s = t[n];
 
     tap_poll(s, millis());
-    if (s.det_close) { s.det_close = false; detail_close(n); }
-    if (s.det_open_col >= 0) { int c = s.det_open_col; s.det_open_col = -1; detail_open(n, c); }
+    // Change the view only once no touch is down or still settling, so a later
+    // press can't be applied to the view it didn't start on.
+    if (!s.tap_down && !s.tap_pending) {
+        if (s.det_close) { s.det_close = false; detail_close(n); }
+        if (s.det_open_col >= 0) { int c = s.det_open_col; s.det_open_col = -1; detail_open(n, c); }
+    }
     if (s.det && millis() - s.det_opened > DETAIL_TIMEOUT_MS) detail_close(n);
 
     uint32_t now = millis();

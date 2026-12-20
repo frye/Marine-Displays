@@ -79,6 +79,9 @@ void tank_data_note(uint8_t type, uint8_t inst, float level, float capacity_m3) 
     if (!e) {
         for (int i = 0; i < TANK_MAX_SEEN && !e; i++)
             if (!g_tanks[i].used) e = &g_tanks[i];
+        // Table full: reuse a tank that has gone quiet (its rx_ms is cleared once stale)
+        for (int i = 0; i < TANK_MAX_SEEN && !e; i++)
+            if (g_tanks[i].rx_ms == 0) e = &g_tanks[i];
         if (e) {
             memset(e, 0, sizeof(*e));
             e->used = true;
