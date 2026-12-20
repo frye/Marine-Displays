@@ -194,7 +194,7 @@ void tank_names_set(int screen, const String names[TANK_SLOTS]) {
     if (screen < 0 || screen >= NUM_SCREENS) return;
     load_names();
     bool changed = false;
-    String joined;
+    String joined, clean[TANK_SLOTS];
     for (int i = 0; i < TANK_SLOTS; i++) {
         String v = names[i];
         v.replace("\x1f", "");
@@ -202,15 +202,19 @@ void tank_names_set(int screen, const String names[TANK_SLOTS]) {
         v.replace("\n", "");
         v.trim();
         if (v.length() > 24) v = v.substring(0, 24);
-        if (v != g_names[screen][i]) { g_names[screen][i] = v; changed = true; }
+        if (v != g_names[screen][i]) changed = true;
+        clean[i] = v;
         if (i) joined += '\x1f';
         joined += v;
     }
     if (!changed) return;
     Preferences p;
     if (!p.begin(NAMES_NS, false)) return;
-    p.putString(("n" + String(screen)).c_str(), joined);
+    const bool ok = p.putString(("n" + String(screen)).c_str(), joined) == joined.length();
     p.end();
+    // Only cache what was saved, so a failed save is retried next time
+    if (ok)
+        for (int i = 0; i < TANK_SLOTS; i++) g_names[screen][i] = clean[i];
 }
 
 // ── Full / empty levels ─────────────────────────────────────────────────────
@@ -242,11 +246,11 @@ void tank_alarms_set(int screen, const uint8_t levels[TANK_SLOTS]) {
     uint8_t v[TANK_SLOTS];
     for (int i = 0; i < TANK_SLOTS; i++) v[i] = levels[i] <= 99 ? levels[i] : 0;
     if (memcmp(v, g_alarms[screen], TANK_SLOTS) == 0) return;
-    memcpy(g_alarms[screen], v, TANK_SLOTS);
     Preferences p;
     if (!p.begin(NAMES_NS, false)) return;
-    p.putBytes(("a" + String(screen)).c_str(), v, TANK_SLOTS);
+    const bool ok = p.putBytes(("a" + String(screen)).c_str(), v, TANK_SLOTS) == TANK_SLOTS;
     p.end();
+    if (ok) memcpy(g_alarms[screen], v, TANK_SLOTS);
 }
 
 String tank_display_name(int screen, int slot, const char* path) {
