@@ -200,9 +200,9 @@ static SlotView read_slot(int n, int slot) {
     uint8_t dir = *tank_slot_warn_dir(cfg, slot);
     v.warn_high = dir == TANK_WARN_HIGH || (dir != TANK_WARN_LOW && tank_type_warns_high(type));
     float w = tank_slot_warn_pct(cfg, slot);
-    // Defaults: waste 65% warning / 85% full, fuel 40% / 20% empty, water 35% / 15% empty
-    const float def_warn  = v.warn_high ? 65.0f : v.group == GRP_FUEL ? 40.0f : 35.0f;
-    const float def_alarm = v.warn_high ? 85.0f : v.group == GRP_FUEL ? 20.0f : 15.0f;
+    // Defaults: waste 65% warning / 85% full, fuel and water 40% warning / 20% empty
+    const float def_warn  = v.warn_high ? 65.0f : 40.0f;
+    const float def_alarm = v.warn_high ? 85.0f : 20.0f;
     v.warn_pct = (w >= 1.0f && w <= 99.0f) ? w : def_warn;
     int a = tank_alarm_get(n, slot);
     v.alarm_pct = (a >= 1 && a <= 99) ? (float)a : def_alarm;
