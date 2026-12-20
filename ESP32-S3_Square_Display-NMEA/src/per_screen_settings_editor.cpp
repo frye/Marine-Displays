@@ -87,6 +87,10 @@ static lv_obj_t *s_textarea = nullptr;
 static FieldAction *s_keyboard_action = nullptr;
 static ScreenDraft s_draft;
 static ScreenDraft s_original;
+// Tank fields as they were before the draft became a Tanks screen (see apply_choice)
+static ScreenConfig s_pre_tanks;
+static uint8_t s_pre_tanks_alarms[TANK_SLOTS];
+static bool s_tanks_reset = false;
 static std::vector<FieldAction> s_actions;
 static int s_screen = 0;
 static bool s_subpage = false;
@@ -651,7 +655,8 @@ static void configure_picker_options(FieldAction &action) {
             for (int k = 0; k < seen; ++k)
                 add_text_choice(action, String(tank_type_name(types[k])) + " " + String(insts[k] + 1) + " (seen)",
                                 tank_make_path(types[k], insts[k]));
-            static const uint8_t kTypes[] = {TANK_BLACK, TANK_GRAY, TANK_WATER, TANK_FUEL};
+            static const uint8_t kTypes[] = {TANK_BLACK, TANK_GRAY, TANK_WATER, TANK_FUEL,
+                                             TANK_GASOLINE, TANK_OIL, TANK_LIVEWELL};
             for (uint8_t ty : kTypes)
                 for (uint8_t in = 0; in < 4; ++in)
                     add_text_choice(action, String(tank_type_name(ty)) + " " + String(in + 1),
@@ -742,20 +747,27 @@ static void apply_choice(FieldAction &action, const Choice &choice) {
         else if (action.type == ValueType::CustomLabel) s_draft.labels[action.index] = choice.text;
         else set_string(action.offset, choice.text, string_capacity(action));
     } else {
+        const bool type_change = action.offset == offsetof(ScreenConfig, display_type);
+        const int32_t old_type = type_change ? read_integer(action) : 0;
         write_integer(action, choice.number);
-        // The Tanks screen shares fields with other screens: undo an earlier reset when
-        // the type changes again, and clear them for a screen becoming a Tanks screen.
-        if (action.offset == offsetof(ScreenConfig, display_type)) {
-            for (int i = 0; i < TANK_SLOTS; ++i) {
-                memcpy(tank_slot_path(&s_draft.config, i), tank_slot_path(&s_original.config, i), 128);
-                *tank_slot_warn_dir(&s_draft.config, i) = *tank_slot_warn_dir(&s_original.config, i);
-                tank_set_warn_pct(&s_draft.config, i, tank_slot_warn_pct(&s_original.config, i));
-                s_draft.tank_alarms[i] = s_original.tank_alarms[i];
-                tank_set_capacity_l(&s_draft.config, i, tank_slot_capacity_l(&s_original.config, i));
-            }
-            if (choice.number == DISPLAY_TYPE_TANKS && s_original.config.display_type != DISPLAY_TYPE_TANKS) {
+        // The Tanks screen shares fields with other screens: clear them for a screen
+        // becoming a Tanks screen, and put them back if it changes away again.
+        if (type_change && choice.number != old_type) {
+            if (choice.number == DISPLAY_TYPE_TANKS) {
+                memcpy(&s_pre_tanks, &s_draft.config, sizeof(ScreenConfig));
+                memcpy(s_pre_tanks_alarms, s_draft.tank_alarms, sizeof(s_pre_tanks_alarms));
+                s_tanks_reset = true;
                 tank_cfg_reset(&s_draft.config);
                 memset(s_draft.tank_alarms, 0, sizeof(s_draft.tank_alarms));
+            } else if (old_type == DISPLAY_TYPE_TANKS && s_tanks_reset) {
+                for (int i = 0; i < TANK_SLOTS; ++i) {
+                    memcpy(tank_slot_path(&s_draft.config, i), tank_slot_path(&s_pre_tanks, i), 128);
+                    *tank_slot_warn_dir(&s_draft.config, i) = *tank_slot_warn_dir(&s_pre_tanks, i);
+                    tank_set_warn_pct(&s_draft.config, i, tank_slot_warn_pct(&s_pre_tanks, i));
+                    tank_set_capacity_l(&s_draft.config, i, tank_slot_capacity_l(&s_pre_tanks, i));
+                }
+                memcpy(s_draft.tank_alarms, s_pre_tanks_alarms, sizeof(s_pre_tanks_alarms));
+                s_tanks_reset = false;
             }
         }
     }
@@ -1340,6 +1352,7 @@ extern "C" void ui_screen_settings_editor_open(int screen_num) {
         s_original.labels[slot] = s_draft.labels[slot] = get_custom_label(s_screen, slot);
     for (int i = 0; i < TANK_SLOTS; ++i)
         s_original.tank_alarms[i] = s_draft.tank_alarms[i] = tank_alarm_get(s_screen, i);
+    s_tanks_reset = false;
     s_subpage = false;
     s_list_scroll = 0;
     render(0);

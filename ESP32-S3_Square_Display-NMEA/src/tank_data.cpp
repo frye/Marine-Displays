@@ -11,7 +11,7 @@ typedef struct {
     bool     used;
     uint8_t  type, inst;
     float    level, capacity_m3;
-    uint32_t rx_ms;            // millis() of the last level, 0 = none yet
+    uint32_t rx_ms;            // millis() of the last level, 0 = none recently
     uint16_t head, count;      // history ring
     uint8_t  hist[TANK_HIST_LEN];
 } TankEntry;
@@ -55,9 +55,10 @@ static TankEntry* find_entry(uint8_t type, uint8_t inst) {
     return nullptr;
 }
 
-// ms since rx; 0 if rx was stamped after now was read (another task, other core)
+// ms since rx. Both are read with g_tank_mux held, so rx is never after now and
+// unsigned arithmetic stays right across the millis() wrap.
 static uint32_t age_since(uint32_t now, uint32_t rx) {
-    return (int32_t)(now - rx) < 0 ? 0 : now - rx;
+    return now - rx;
 }
 
 static void push_sample(TankEntry& e, uint32_t now) {
@@ -71,8 +72,8 @@ static void push_sample(TankEntry& e, uint32_t now) {
 
 void tank_data_note(uint8_t type, uint8_t inst, float level, float capacity_m3) {
     if (!g_tanks || type >= TANK_TYPE_COUNT) return;
-    uint32_t now = millis();
     portENTER_CRITICAL(&g_tank_mux);
+    const uint32_t now = millis();
     TankEntry* e = find_entry(type, inst);
     bool is_new = false;
     if (!e) {
@@ -100,8 +101,8 @@ bool tank_data_get(const char* path, TankReading* out) {
     uint8_t type, inst;
     if (!tank_parse_path(path, &type, &inst)) return false;
     TankReading r = { type, inst, NAN, NAN, UINT32_MAX };
-    uint32_t now = millis();
     portENTER_CRITICAL(&g_tank_mux);
+    const uint32_t now = millis();
     if (TankEntry* e = find_entry(type, inst)) {
         r.level = e->level;
         r.capacity_m3 = e->capacity_m3;
@@ -134,8 +135,13 @@ void tank_data_service() {
     g_next_sample_ms += TANK_HIST_STEP_MS;
     if ((int32_t)(now - g_next_sample_ms) >= 0) g_next_sample_ms = now + TANK_HIST_STEP_MS;  // after a long stall
     portENTER_CRITICAL(&g_tank_mux);
-    for (int i = 0; i < TANK_MAX_SEEN; i++)
-        if (g_tanks[i].used) push_sample(g_tanks[i], now);
+    now = millis();
+    for (int i = 0; i < TANK_MAX_SEEN; i++) {
+        if (!g_tanks[i].used) continue;
+        push_sample(g_tanks[i], now);
+        // Forget the time of a stale level, so it stays stale once millis() wraps
+        if (g_tanks[i].rx_ms && age_since(now, g_tanks[i].rx_ms) > TANK_STALE_MS) g_tanks[i].rx_ms = 0;
+    }
     portEXIT_CRITICAL(&g_tank_mux);
 }
 
