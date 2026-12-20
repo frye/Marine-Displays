@@ -16,6 +16,7 @@
 #include "nmea2000_config.h"
 #include "screen_config_c_api.h"
 #include "signalk_config.h"
+#include "tank_data.h"
 #include "ui.h"
 #include "ui_Settings.h"
 
@@ -94,7 +95,7 @@ static int s_page_zone = 0;
 
 static const char *kDisplayNames[] = {
     "Gauge", "Single Value", "Dual Value", "Quad Value", "Gauge + Value",
-    "Graph", "Compass", "Position", "AIS", "Attitude", "Anchor Alarm", "Wind"
+    "Graph", "Compass", "Position", "AIS", "Attitude", "Anchor Alarm", "Wind", "Tanks"
 };
 static const char *kFontNames[] = {
     "Small (48pt)", "Medium (72pt)", "Large (96pt)",
@@ -478,6 +479,12 @@ static std::vector<FieldAction> build_data_fields() {
         case DISPLAY_TYPE_ANCHOR:
             add_path("Depth display", offsetof(ScreenConfig, number_path), fields);
             break;
+        case DISPLAY_TYPE_TANKS:
+            for (int i = 0; i < TANK_SLOTS; ++i) {
+                static const char *names[TANK_SLOTS] = {"Tank 1", "Tank 2", "Tank 3", "Tank 4", "Tank 5", "Tank 6"};
+                add_path(names[i], tank_slot_path(&s_draft.config, i) - (char *)&s_draft.config, fields);
+            }
+            break;
         case DISPLAY_TYPE_WIND:
             add_data_field("Bottom left", offsetof(ScreenConfig, quad_bl_path), SIZE_MAX,
                 offsetof(ScreenConfig, quad_bl_font_color), 2, fields, 2);
@@ -501,6 +508,7 @@ static std::vector<FieldAction> build_style_fields() {
         case DISPLAY_TYPE_POSITION:
         case DISPLAY_TYPE_AIS:
         case DISPLAY_TYPE_WIND:
+        case DISPLAY_TYPE_TANKS:
             add_color("Background color", offsetof(ScreenConfig, number_bg_color), fields);
             break;
         default:
@@ -566,10 +574,33 @@ static std::vector<FieldAction> build_setup_fields() {
             break;
         case DISPLAY_TYPE_ANCHOR:
             break;
+        case DISPLAY_TYPE_TANKS:
+            for (int i = 0; i < TANK_SLOTS; ++i) {
+                ScreenConfig *c = &s_draft.config;
+                if (!tank_parse_path(tank_slot_path(c, i), NULL, NULL)) continue;
+                char label[40];
+                snprintf(label, sizeof(label), "Tank %d warns when", i + 1);
+                FieldAction &dir = add_choice(label,
+                    (size_t)((char *)tank_slot_warn_dir(c, i) - (char *)c), ValueType::UInt8, fields);
+                add_number_choice(dir, "Auto (by fluid type)", TANK_WARN_AUTO);
+                add_number_choice(dir, "Full", TANK_WARN_HIGH);
+                add_number_choice(dir, "Low", TANK_WARN_LOW);
+                snprintf(label, sizeof(label), "Tank %d warning %% (0 = auto)", i + 1);
+                add_action(label, offsetof(ScreenConfig, min) + i * sizeof(float), ValueType::Float, fields);
+                snprintf(label, sizeof(label), "Tank %d capacity L (0 = from tank)", i + 1);
+                add_action(label, offsetof(ScreenConfig, max) + i * sizeof(float), ValueType::Float, fields);
+            }
+            break;
         default:
             break;
     }
     return fields;
+}
+
+static bool is_tank_slot_offset(size_t offset) {
+    for (int i = 0; i < TANK_SLOTS; ++i)
+        if (offset == (size_t)(tank_slot_path(&s_draft.config, i) - (char *)&s_draft.config)) return true;
+    return false;
 }
 
 static void add_shared_data_options(FieldAction &action) {
@@ -603,6 +634,25 @@ static void configure_picker_options(FieldAction &action) {
             String current = field_value(action);
             if (current.length() && current != "Custom Color")
                 add_text_choice(action, current, current);
+        } else if (s_draft.config.display_type == DISPLAY_TYPE_TANKS && is_tank_slot_offset(action.offset)) {
+            add_text_choice(action, "None", "");
+            uint8_t types[TANK_MAX_SEEN], insts[TANK_MAX_SEEN];
+            const int seen = tank_data_seen(types, insts, TANK_MAX_SEEN);
+            for (int k = 0; k < seen; ++k)
+                add_text_choice(action, String(tank_type_name(types[k])) + " " + String(insts[k] + 1) + " (seen)",
+                                tank_make_path(types[k], insts[k]));
+            static const uint8_t kTypes[] = {TANK_BLACK, TANK_GRAY, TANK_WATER, TANK_FUEL};
+            for (uint8_t ty : kTypes)
+                for (uint8_t in = 0; in < 4; ++in)
+                    add_text_choice(action, String(tank_type_name(ty)) + " " + String(in + 1),
+                                    tank_make_path(ty, in));
+            String current = field_value(action);
+            if (current.length()) {
+                bool listed = false;
+                for (const Choice &choice : action.choices) listed |= choice.text == current;
+                if (!listed) add_text_choice(action, current, current);
+            }
+            return;
         } else if (action.type == ValueType::GaugePath ||
                    action.offset == offsetof(ScreenConfig, number_path) ||
                    action.offset == offsetof(ScreenConfig, dual_top_path) ||
@@ -683,6 +733,18 @@ static void apply_choice(FieldAction &action, const Choice &choice) {
         else set_string(action.offset, choice.text, string_capacity(action));
     } else {
         write_integer(action, choice.number);
+        // The Tanks screen shares fields with other screens: undo an earlier reset when
+        // the type changes again, and clear them for a screen becoming a Tanks screen.
+        if (action.offset == offsetof(ScreenConfig, display_type)) {
+            for (int i = 0; i < TANK_SLOTS; ++i) {
+                memcpy(tank_slot_path(&s_draft.config, i), tank_slot_path(&s_original.config, i), 128);
+                *tank_slot_warn_dir(&s_draft.config, i) = *tank_slot_warn_dir(&s_original.config, i);
+                tank_set_warn_pct(&s_draft.config, i, tank_slot_warn_pct(&s_original.config, i));
+                tank_set_capacity_l(&s_draft.config, i, tank_slot_capacity_l(&s_original.config, i));
+            }
+            if (choice.number == DISPLAY_TYPE_TANKS && s_original.config.display_type != DISPLAY_TYPE_TANKS)
+                tank_cfg_reset(&s_draft.config);
+        }
     }
 }
 
@@ -1082,7 +1144,7 @@ static void render() {
         std::vector<FieldAction> fields;
         FieldAction &type = add_choice("Display type", offsetof(ScreenConfig, display_type),
                                        ValueType::UInt8, fields);
-        for (int i = 0; i < 12; ++i) add_number_choice(type, kDisplayNames[i], i);
+        for (int i = 0; i <= DISPLAY_TYPE_TANKS; ++i) add_number_choice(type, kDisplayNames[i], i);
         make_actions(fields);
         for (FieldAction &action : s_actions) add_row(action);
         add_section_title("Choose which instrument this screen shows.");

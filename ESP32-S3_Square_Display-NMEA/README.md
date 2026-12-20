@@ -14,6 +14,7 @@ It features:
 - Touch and non Touch options
 - Number display with different display options, Single large display, Dual screen, Quad Screen
 - Anchor watch display
+- Tanks display: one column per tank (up to 6), picked by fluid type and instance, so two black water tanks each get their own column. A dashed line marks the warning level; waste tanks show FULL at or above it, fuel and water show LOW at or below it. Tap a tank to see its last 24 hours.
 - Custom per-screen display labels (override the default field description shown on screen)
 - Dual Gauge, Guage with added number display (Wind instrument style)
 - Graph display with the option for an additional data source & data retained while device is powered
@@ -32,6 +33,24 @@ On the AIS radar, the top-right `+` button zooms in to the next smaller radius;
 the display is saved when you leave the AIS screen (or five minutes after the
 last press), not while you watch it, because saving to internal flash briefly
 glitches the picture. The web settings show the same selection.
+
+### Tanks screen
+
+Choose "Tanks" as the display type and pick up to six tanks in the web settings.
+Each tank is a fluid type and an instance number from PGN 127505; tanks heard
+on the network are listed first with their current level. Only the tanks you
+pick are shown, and the columns get narrower as you add more.
+
+- Warning level: blank uses 80% for gray and black water and 25% for fuel and
+  water. "Warn when" Auto follows the fluid type; Full or Low overrides it.
+- Volume shows under each tank when the tank sends its capacity, or when you
+  enter one in litres.
+- A tank with no update for 30 seconds shows `--` and a grey fill.
+- Tap a tank for the detail view: the tank with its volume and a chart of the
+  last 24 hours (one sample every 5 minutes, kept in memory until the display
+  restarts). Tap again, or wait a minute, to go back.
+
+The layout drafts are in [docs/tank-mockups.html](docs/tank-mockups.html).
 
 ### Anchor controls
 

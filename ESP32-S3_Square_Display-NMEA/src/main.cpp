@@ -35,6 +35,8 @@ bool test_mode = false;
 #include "ais_display.h"
 #include "attitude_display.h"
 #include "anchor_display.h"
+#include "tank_display.h"
+#include "tank_data.h"
 #include "Gyro_QMI8658.h"
 #include "unit_convert.h"
 #include "version.h"
@@ -880,6 +882,9 @@ extern "C" void update_needles_for_screen(int screen_num) {
             wind_display_update_field(screen_idx, side, 0, v, unit.c_str(), desc.c_str());
         }
         return;
+    } else if (screen_configs[screen_idx].display_type == DISPLAY_TYPE_TANKS) {
+        tank_display_update(screen_idx);
+        return;
     } else if (screen_configs[screen_idx].display_type == DISPLAY_TYPE_ATTITUDE) {
         // Attitude display — pitch/roll/yaw from onboard IMU
         float att_pitch, att_roll, att_yaw;
@@ -1373,6 +1378,7 @@ void loop() {
     if (firmware_upgrade_in_progress()) { delay(10); return; }
     poll_wifi_scan();   // collect background WiFi scan results without blocking
     n2k_seen_service(); // persist newly seen fields once they settle
+    tank_data_service(); // 5-minute tank history samples
 
     // Internal RAM once a minute, so logs show how close to the limit it runs
     static unsigned long last_mem_log = 0;

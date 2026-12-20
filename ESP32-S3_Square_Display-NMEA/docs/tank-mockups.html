@@ -1,0 +1,96 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Holding tank display mockups</title>
+<style>
+body{background:#1b1f24;color:#ddd;font-family:Inter,Helvetica,Arial,sans-serif;margin:24px}
+h2{margin:32px 0 8px;font-weight:600}
+p.note{color:#9aa;margin:0 0 12px;max-width:900px}
+.grid{display:flex;flex-wrap:wrap;gap:20px}
+.card{width:480px}
+.card svg{width:480px;height:480px;border-radius:14px;display:block;background:#000}
+.card .t{margin:6px 2px 0;font-size:14px}.card .t b{color:#fff}
+.card .d{color:#9aa;font-size:13px;margin:2px}
+</style></head><body>
+<h1>Holding tank display mockups (480×480)</h1>
+<p class="note">Sample data: FWD HEAD 72 % (amber), AFT HEAD 31 % (green), black water, capacity 80 L each. Colors for holding tanks: green below 60 %, amber 60–80 %, red above 80 %. Some variants also show fresh water and fuel to check that the layout scales.</p>
+<div id="root"></div>
+<script>
+const W=480,F='Inter,Helvetica,Arial,sans-serif';
+const T=[{n:'FWD HEAD',p:72,cap:80},{n:'AFT HEAD',p:31,cap:80}];
+const T4=[...T,{n:'FRESH',p:88,cap:240,low:true},{n:'FUEL',p:45,cap:400,low:true}];
+const col=(t)=>{const p=t.p;if(t.low)return p<15?'#e5484d':p<30?'#f5a524':'#3b9eff';return p>80?'#e5484d':p>60?'#f5a524':'#30a46c'};
+const txt=(x,y,s,sz,c='#fff',a='middle',w=600)=>`<text x="${x}" y="${y}" font-family="${F}" font-size="${sz}" fill="${c}" text-anchor="${a}" font-weight="${w}">${s}</text>`;
+const L=(t)=>Math.round(t.cap*t.p/100);
+const hist=(seed,end,n=48)=>{let a=[],v=end-30;for(let i=0;i<n;i++){v+=0.6+Math.sin(i*seed)*0.8;if(i==18)v-=40;a.push(Math.max(2,Math.min(98,v)))}const k=end-a[n-1];return a.map(x=>Math.max(2,Math.min(98,x+k)))};
+const path=(a,x,y,w,h)=>a.map((v,i)=>`${i?'L':'M'}${(x+i*w/(a.length-1)).toFixed(1)},${(y+h-v/100*h).toFixed(1)}`).join('');
+function arc(cx,cy,r,a0,a1){const p=(a)=>[cx+r*Math.cos(a*Math.PI/180),cy+r*Math.sin(a*Math.PI/180)];const [x0,y0]=p(a0),[x1,y1]=p(a1);return `M${x0},${y0}A${r},${r} 0 ${a1-a0>180?1:0} 1 ${x1},${y1}`}
+const S=[];const add=(g,id,title,desc,body)=>S.push({g,id,title,desc,body});
+
+// ---------- Option 1: columns ----------
+add(1,'1a','Rounded tanks','Classic tank shapes with % inside and the name below.',(()=>{let s='';T.forEach((t,i)=>{const x=70+i*190,y=60,w=150,h=330,fh=h*t.p/100;
+s+=`<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="24" fill="#111" stroke="#555" stroke-width="3"/>
+<clipPath id="c1a${i}"><rect x="${x}" y="${y}" width="${w}" height="${h}" rx="24"/></clipPath>
+<rect x="${x}" y="${y+h-fh}" width="${w}" height="${fh}" fill="${col(t)}" clip-path="url(#c1a${i})"/>`+txt(x+w/2,y+h/2+20,t.p+'%',56)+txt(x+w/2,y+h+50,t.n,26,'#ccc')});return s})());
+add(1,'1b','Thin tubes with scale','Narrow tubes with 25 % tick marks; large number above each.',(()=>{let s='';T.forEach((t,i)=>{const x=110+i*200,y=130,w=60,h=270,fh=h*t.p/100;
+s+=txt(x+w/2,95,t.p+'%',64,col(t));for(let k=0;k<=4;k++){const yy=y+h-h*k/4;s+=`<line x1="${x-22}" y1="${yy}" x2="${x-6}" y2="${yy}" stroke="#666" stroke-width="2"/>`}
+s+=`<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="30" fill="#151515" stroke="#444" stroke-width="2"/><rect x="${x+6}" y="${y+h-fh+6}" width="${w-12}" height="${fh-12}" rx="24" fill="${col(t)}"/>`+txt(x+w/2,y+h+45,t.n,24,'#ccc')});return s})());
+add(1,'1c','Segmented LED columns','10 segments per tank, each lit in its zone color.',(()=>{let s='';T.forEach((t,i)=>{const x=80+i*190,w=130;for(let k=0;k<10;k++){const y=380-k*30,on=t.p>=k*10+5;const z=k>=8?'#e5484d':k>=6?'#f5a524':'#30a46c';s+=`<rect x="${x}" y="${y}" width="${w}" height="24" rx="4" fill="${on?z:'#1c1c1c'}"/>`}
+s+=txt(x+w/2,60,t.p+'%',48)+txt(x+w/2,445,t.n,24,'#ccc')});return s})());
+add(1,'1d','Wave surface + volume','Tank with a wave on the liquid surface; litres shown below the %.',(()=>{let s='';T.forEach((t,i)=>{const x=60+i*190,y=50,w=170,h=320,ly=y+h-h*t.p/100;
+s+=`<clipPath id="c1d${i}"><rect x="${x}" y="${y}" width="${w}" height="${h}" rx="18"/></clipPath><rect x="${x}" y="${y}" width="${w}" height="${h}" rx="18" fill="#0d0d0d"/>
+<path d="M${x},${ly} q${w/4},-14 ${w/2},0 t${w/2},0 V${y+h} H${x}Z" fill="${col(t)}" opacity=".9" clip-path="url(#c1d${i})"/><rect x="${x}" y="${y}" width="${w}" height="${h}" rx="18" fill="none" stroke="#666" stroke-width="3"/>`
++txt(x+w/2,y+130,t.p+'%',52)+txt(x+w/2,y+170,L(t)+' / '+t.cap+' L',22,'#ddd',  'middle',400)+txt(x+w/2,y+h+50,t.n,24,'#ccc')});return s})());
+add(1,'1e','Four columns with threshold line','Scales to 4 tanks; dashed line marks the warning level and a FULL badge shows over 80 %.',(()=>{let s='';T4.map((t,i)=>i==0?{...t,p:84}:t).forEach((t,i)=>{const x=28+i*112,y=70,w=88,h=320,fh=h*t.p/100,th=t.low?y+h-h*.3:y+h-h*.8;
+s+=`<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="12" fill="#111" stroke="#444" stroke-width="2"/><rect x="${x+4}" y="${y+h-fh+4}" width="${w-8}" height="${fh-8}" rx="9" fill="${col(t)}"/>
+<line x1="${x-4}" y1="${th}" x2="${x+w+4}" y2="${th}" stroke="#fff" stroke-dasharray="6 5" stroke-width="2"/>`+txt(x+w/2,y-18,t.p+'%',34)+txt(x+w/2,y+h+40,t.n,18,'#ccc');
+if(!t.low&&t.p>80)s+=`<rect x="${x+12}" y="${y+h/2-20}" width="${w-24}" height="30" rx="6" fill="#000" opacity=".6"/>`+txt(x+w/2,y+h/2+2,'FULL',20,'#fff')});return s})());
+
+// ---------- Option 2: horizontal bars ----------
+add(2,'2a','Plain rows','Name, bar and % on one row each. Simple and dense.',(()=>{let s='';T.forEach((t,i)=>{const y=170+i*110;s+=txt(40,y,t.n,26,'#ccc','start')+txt(440,y,t.p+'%',34,'#fff','end')
++`<rect x="40" y="${y+18}" width="400" height="34" rx="8" fill="#1a1a1a"/><rect x="40" y="${y+18}" width="${4*t.p}" height="34" rx="8" fill="${col(t)}"/>`});return s})());
+add(2,'2b','Large number rows','Huge % per tank with a thin progress line underneath.',(()=>{let s='';T.forEach((t,i)=>{const y=60+i*215;s+=txt(40,y+30,t.n,26,'#aaa','start',500)+txt(440,y+120,t.p+'%',120,col(t),'end',700)
++`<rect x="40" y="${y+150}" width="400" height="10" rx="5" fill="#222"/><rect x="40" y="${y+150}" width="${4*t.p}" height="10" rx="5" fill="${col(t)}"/>`});return s})());
+add(2,'2c','Segmented rows','20 segments per bar, zone-colored like an LED meter.',(()=>{let s='';T.forEach((t,i)=>{const y=150+i*140;s+=txt(40,y,t.n,26,'#ccc','start')+txt(440,y,t.p+'%',36,'#fff','end');for(let k=0;k<20;k++){const on=t.p>=k*5+2.5,z=k>=16?'#e5484d':k>=12?'#f5a524':'#30a46c';s+=`<rect x="${40+k*20.5}" y="${y+20}" width="16" height="60" rx="3" fill="${on?z:'#1c1c1c'}"/>`}});return s})());
+add(2,'2d','Four rows with volume','Scales to 4 tanks; shows litres and space left (holding) or remaining (fresh/fuel).',(()=>{let s='';T4.forEach((t,i)=>{const y=75+i*105,v=L(t),rest=t.low?`${v} L left`:`${t.cap-v} L free`;
+s+=txt(30,y,t.n,22,'#ccc','start')+txt(450,y,t.p+'%',28,'#fff','end')+`<rect x="30" y="${y+12}" width="420" height="26" rx="6" fill="#1a1a1a"/><rect x="30" y="${y+12}" width="${4.2*t.p}" height="26" rx="6" fill="${col(t)}"/>`+txt(30,y+62,`${v} / ${t.cap} L`,18,'#888','start',400)+txt(450,y+62,rest,18,'#888','end',400)});return s})());
+add(2,'2e','Pill bars with icons','Round icon badge per tank type and a fat pill bar with the % inside.',(()=>{let s='';T.forEach((t,i)=>{const y=150+i*150;s+=`<circle cx="75" cy="${y+30}" r="40" fill="#222" stroke="${col(t)}" stroke-width="4"/>`+txt(75,y+42,'WC',30,col(t))+txt(140,y-5,t.n,24,'#ccc','start')
++`<rect x="135" y="${y+5}" width="315" height="56" rx="28" fill="#1a1a1a"/><rect x="135" y="${y+5}" width="${Math.max(56,3.15*t.p)}" height="56" rx="28" fill="${col(t)}"/>`+txt(160,y+44,t.p+'%',30,'#000','start',700)});return s})());
+
+// ---------- Option 3: arcs ----------
+add(3,'3a','Stacked half-arcs','Two large semicircle gauges, one above the other.',(()=>{let s='';T.forEach((t,i)=>{const cx=240,cy=200+i*220,r=150;s+=`<path d="${arc(cx,cy,r,180,360)}" stroke="#222" stroke-width="30" fill="none" stroke-linecap="round"/><path d="${arc(cx,cy,r,180,180+1.8*t.p)}" stroke="${col(t)}" stroke-width="30" fill="none" stroke-linecap="round"/>`+txt(cx,cy-30,t.p+'%',64)+txt(cx,cy+10,t.n,22,'#aaa')});return s})());
+add(3,'3b','Two rings side by side','Full 360° rings with % centered and name below.',(()=>{let s='';T.forEach((t,i)=>{const cx=125+i*230,cy=230,r=95;s+=`<circle cx="${cx}" cy="${cy}" r="${r}" stroke="#222" stroke-width="22" fill="none"/><circle cx="${cx}" cy="${cy}" r="${r}" stroke="${col(t)}" stroke-width="22" fill="none" stroke-dasharray="${2*Math.PI*r*t.p/100} 999" transform="rotate(-90 ${cx} ${cy})" stroke-linecap="round"/>`+txt(cx,cy+18,t.p+'%',52)+txt(cx,cy+r+60,t.n,24,'#ccc')});return s})());
+add(3,'3c','Concentric rings','One ring per tank around a shared center; legend at the bottom.',(()=>{let s='';const cx=240,cy=210;T4.forEach((t,i)=>{const r=170-i*36;s+=`<circle cx="${cx}" cy="${cy}" r="${r}" stroke="#1d1d1d" stroke-width="26" fill="none"/><circle cx="${cx}" cy="${cy}" r="${r}" stroke="${col(t)}" stroke-width="26" fill="none" stroke-dasharray="${2*Math.PI*r*t.p/100} 9999" transform="rotate(-90 ${cx} ${cy})" stroke-linecap="round"/>`;
+const lx=20+i*115;s+=`<rect x="${lx}" y="420" width="14" height="14" rx="3" fill="${col(t)}"/>`+txt(lx+20,432,`${t.n} ${t.p}%`,15,'#ccc','start',500)});return s})());
+add(3,'3d','270° gauges with zones','Gauge style like the engine screens: colored zone band, needle and digital %.',(()=>{let s='';T.forEach((t,i)=>{const cx=240,cy=125+i*230,r=95;[[0,60,'#30a46c'],[60,80,'#f5a524'],[80,100,'#e5484d']].forEach(([a,b,c])=>s+=`<path d="${arc(cx,cy,r,135+2.7*a,135+2.7*b)}" stroke="${c}" stroke-width="12" fill="none"/>`);
+const ang=(135+2.7*t.p)*Math.PI/180;s+=`<line x1="${cx}" y1="${cy}" x2="${cx+(r-10)*Math.cos(ang)}" y2="${cy+(r-10)*Math.sin(ang)}" stroke="#fff" stroke-width="5" stroke-linecap="round"/><circle cx="${cx}" cy="${cy}" r="9" fill="#fff"/>`+txt(cx-150,cy,t.n,20,'#aaa','middle',500)+txt(cx+150,cy+10,t.p+'%',40,col(t))});return s})());
+add(3,'3e','2×2 ring grid','Four small rings: two holding tanks now, fresh water and fuel later.',(()=>{let s='';T4.forEach((t,i)=>{const cx=125+(i%2)*230,cy=125+Math.floor(i/2)*230,r=78;s+=`<circle cx="${cx}" cy="${cy}" r="${r}" stroke="#222" stroke-width="18" fill="none"/><circle cx="${cx}" cy="${cy}" r="${r}" stroke="${col(t)}" stroke-width="18" fill="none" stroke-dasharray="${2*Math.PI*r*t.p/100} 999" transform="rotate(-90 ${cx} ${cy})" stroke-linecap="round"/>`+txt(cx,cy+8,t.p+'%',38)+txt(cx,cy+34,t.n,15,'#aaa',  'middle',500)});return s})());
+
+// ---------- Detail views (tap a tank) ----------
+const t=T[0],h=hist(0.7,72),back=txt(20,36,'‹ Tanks',20,'#888','start',500);
+add(4,'D1','Tank + 24 h line','Small filled tank on the left; last 24 h line chart on the right.',back+`<rect x="30" y="90" width="110" height="300" rx="16" fill="#111" stroke="#555" stroke-width="3"/><rect x="34" y="${90+300*(1-t.p/100)}" width="102" height="${296*t.p/100}" rx="12" fill="${col(t)}"/>`+txt(85,430,t.p+'%',40)
++`<rect x="165" y="90" width="295" height="300" fill="#0b0b0b"/>${[0,25,50,75,100].map(k=>`<line x1="165" x2="460" y1="${90+300-3*k}" y2="${90+300-3*k}" stroke="#222"/>`).join('')}<line x1="165" x2="460" y1="${390-240}" y2="${390-240}" stroke="#e5484d" stroke-dasharray="6 5"/><path d="${path(h.slice(24),165,90,295,300)}" stroke="${col(t)}" stroke-width="4" fill="none"/>`+txt(312,430,'last 24 h',18,'#888','middle',400)+txt(460,36,t.n,22,'#ccc','end'));
+add(4,'D2','Big number + area chart','Large % and time to full at the top; 3-day filled area chart below.',back+txt(240,140,t.p+'%',110,col(t),'middle',700)+txt(240,185,`${t.n} · ≈ 2.4 days to full`,22,'#ccc','middle',500)
++`<path d="${path(h,20,230,440,200)}L460,430L20,430Z" fill="${col(t)}" opacity=".25"/><path d="${path(h,20,230,440,200)}" stroke="${col(t)}" stroke-width="3" fill="none"/>`+['-3d','-2d','-1d','now'].map((l,i)=>txt(20+i*146.7,460,l,15,'#777',i==3?'end':i==0?'start':'middle',400)).join(''));
+add(4,'D3','Arc + sparkline + stats','Half-arc gauge on top, a thin sparkline and three numbers: rate, time to full, last pump-out.',back+`<path d="${arc(240,220,140,180,360)}" stroke="#222" stroke-width="26" fill="none" stroke-linecap="round"/><path d="${arc(240,220,140,180,180+1.8*t.p)}" stroke="${col(t)}" stroke-width="26" fill="none" stroke-linecap="round"/>`+txt(240,205,t.p+'%',60)+txt(240,240,t.n,20,'#aaa',  'middle',500)
++`<path d="${path(h,40,265,400,70)}" stroke="#888" stroke-width="2" fill="none"/>`+[['+12 %/day','fill rate'],['2.4 d','to full'],['1.8 d ago','pump-out']].map(([a,b],i)=>txt(90+i*150,395,a,26)+txt(90+i*150,425,b,16,'#888','middle',400)).join(''));
+add(4,'D4','Daily usage bars','How much the tank filled per day over the last 7 days; pump-out days marked.',back+txt(460,36,t.n+' · '+t.p+'%',22,col(t),'end')+txt(240,90,'Litres added per day',20,'#aaa','middle',500)
++[9,11,7,14,10,'P',12].map((v,i)=>{const x=40+i*60;if(v=='P')return `<rect x="${x}" y="130" width="42" height="260" rx="6" fill="none" stroke="#3b9eff" stroke-dasharray="5 4"/>`+txt(x+21,270,'⇣',30,'#3b9eff')+txt(x+21,420,['M','T','W','T','F','S','S'][i],18,'#888','middle',400);const hh=v*16;return `<rect x="${x}" y="${390-hh}" width="42" height="${hh}" rx="6" fill="${col(t)}"/>`+txt(x+21,380-hh,v,18,'#ddd')+txt(x+21,420,['M','T','W','T','F','S','S'][i],18,'#888','middle',400)}).join('')+txt(240,460,'avg 10.5 L/day · 64 L capacity left ≈ 2.4 days',16,'#999','middle',400));
+add(4,'D5','Stats card + range switch','Card-style stats with a line chart and 6 h / 24 h / 3 d / 7 d range buttons.',back+txt(460,36,t.n,22,'#ccc','end')
++[[`${t.p}%`,'level'],[`${L(t)} L`,'in tank'],['2.4 d','to full']].map(([a,b],i)=>`<rect x="${20+i*150}" y="60" width="140" height="90" rx="12" fill="#151515"/>`+txt(90+i*150,108,a,32,i==0?col(t):'#fff')+txt(90+i*150,135,b,15,'#888','middle',400)).join('')
++`<path d="${path(h,20,170,440,210)}" stroke="${col(t)}" stroke-width="3" fill="none"/>`+['6h','24h','3d','7d'].map((l,i)=>`<rect x="${40+i*105}" y="405" width="90" height="44" rx="22" fill="${i==2?'#333':'#151515'}" stroke="#333"/>`+txt(85+i*105,434,l,18,i==2?'#fff':'#888')).join(''));
+
+// ---------- Chosen: 1e scaled to the number of configured tanks ----------
+const T6=[...T4,{n:'GREY',p:55,cap:60},{n:'FUEL 2',p:12,cap:400,low:true}];
+function cols(list){const n=list.length,gap=n>4?12:20,w=Math.min(160,(440-gap*(n-1))/n),x0=(480-(n*w+gap*(n-1)))/2,fs=n>4?26:n>2?34:48,ns=n>4?14:n>2?18:24;let s='';
+ list.forEach((t,i)=>{const x=x0+i*(w+gap),y=80,h=310,fh=h*t.p/100,th=t.low?y+h-h*.3:y+h-h*.8;
+ s+=`<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="12" fill="#111" stroke="#444" stroke-width="2"/><rect x="${x+4}" y="${y+h-fh+4}" width="${w-8}" height="${Math.max(0,fh-8)}" rx="9" fill="${col(t)}"/>
+ <line x1="${x-4}" y1="${th}" x2="${x+w+4}" y2="${th}" stroke="#fff" stroke-dasharray="6 5" stroke-width="2"/>`+txt(x+w/2,y-20,t.p+'%',fs)+txt(x+w/2,y+h+38,t.n,ns,'#ccc');
+ if(!t.low&&t.p>80)s+=`<rect x="${x+8}" y="${y+h/2-20}" width="${w-16}" height="30" rx="6" fill="#000" opacity=".6"/>`+txt(x+w/2,y+h/2+2,'FULL',n>4?14:20,'#fff')});return s}
+add(5,'1e·1','One tank','Single configured sensor: one wide column.',cols([T[0]]));
+add(5,'1e·2','Two tanks','Starting setup: both holding tanks.',cols(T));
+add(5,'1e·6','Six tanks','Maximum: columns narrow, fonts shrink.',cols(T6.map((t,i)=>i==0?{...t,p:84}:t)));
+
+const groups={1:'Option 1 – Tank columns',2:'Option 2 – Horizontal bar list',3:'Option 3 – Arc gauges',4:'Detail screen (tap a tank) – trend options',5:'Chosen: 1e main screen at 1, 2 and 6 tanks (+ D1 detail)'};
+const root=document.getElementById('root');
+for(const g of [5,1,2,3,4]){root.insertAdjacentHTML('beforeend',`<h2>${groups[g]}</h2><div class="grid" id="g${g}"></div>`);
+ for(const m of S.filter(x=>x.g==g))document.getElementById('g'+g).insertAdjacentHTML('beforeend',`<div class="card"><svg viewBox="0 0 ${W} ${W}">${m.body}</svg><div class="t"><b>${m.id}</b> ${m.title}</div><div class="d">${m.desc}</div></div>`)}
+</script></body></html>

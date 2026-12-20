@@ -1,0 +1,523 @@
+// tank_display.cpp — Tanks screen.
+//
+//   Main view:   one column per configured tank, as wide as fits (1-6). The %
+//                sits above, the name and volume below. A dashed line marks the
+//                warning level; waste tanks show FULL at or above it, fuel and
+//                water show LOW at or below it. No update for 30 s shows "--"
+//                and a grey fill.
+//   Detail view: tap a column. Small tank with % and volume on the left, the
+//                last 24 hours on the right. Tap anywhere, or wait 60 s, to go back.
+
+#include "psram_alloc.h"
+#include "tank_display.h"
+#include "tank_data.h"
+#include "signalk_config.h"   // NUM_SCREENS
+#include "screen_config_c_api.h"
+#include "unit_convert.h"
+#include "ui.h"
+#include <Arduino.h>
+#include <math.h>
+
+// ─── Geometry ───────────────────────────────────────────────────────────────
+#define COL_Y          80
+#define COL_H         300
+#define DET_TANK_X     30
+#define DET_TANK_Y     90
+#define DET_TANK_W    110
+#define DET_TANK_H    300
+#define DET_CHART_X   165
+#define DET_CHART_W   295
+#define DETAIL_TIMEOUT_MS   60000UL
+#define DETAIL_CHART_MS     60000UL
+#define UPDATE_MS             250UL
+#define TAP_SLOP_PX            15
+#define TAP_BOUNCE_MS          40
+
+// ─── Colours ────────────────────────────────────────────────────────────────
+#define COL_OK_WASTE   lv_color_hex(0x30A46C)
+#define COL_OK_SUPPLY  lv_color_hex(0x3B9EFF)
+#define COL_WARN       lv_color_hex(0xF5A524)
+#define COL_ALARM      lv_color_hex(0xE5484D)
+#define COL_STALE      lv_color_hex(0x555555)
+#define COL_FRAME_BG   lv_color_hex(0x111111)
+#define COL_FRAME      lv_color_hex(0x444444)
+#define COL_TEXT_DIM   lv_color_hex(0xAAAAAA)
+
+#define ROLE_DETAIL 0xFF
+
+enum TankState : int8_t { ST_NONE = -1, ST_STALE, ST_OK, ST_WARN, ST_ALARM };
+
+typedef struct {
+    int slot;
+    int x, w;
+    lv_obj_t *frame, *fill, *line, *pct, *name, *vol, *badge, *hit;
+    lv_point_t line_pts[2];
+    int last_fill_px;        // -1 = not drawn yet
+    int8_t last_state;
+    char last_pct[8], last_vol[24];
+} TankCol;
+
+typedef struct {
+    lv_obj_t* bg;
+    lv_obj_t* swipe;         // the screen's swipe overlay
+    TankCol col[TANK_SLOTS];
+    int ncol;
+    uint32_t last_update;
+    lv_point_t press_pt;
+    bool press_ok;
+    uint32_t last_release;
+    // Detail view
+    lv_obj_t *det, *det_fill, *det_line, *det_pct, *det_vol, *det_chart;
+    lv_chart_series_t* det_ser;
+    lv_point_t det_line_pts[2];
+    int det_col;
+    bool det_close;          // close on the next update (not inside the event)
+    int det_open_col;        // open on the next update, -1 = none
+    uint32_t det_opened, det_chart_ms;
+    int det_last_fill_px;
+    int8_t det_last_state;
+    char det_last_pct[8], det_last_vol[24];
+} TankScreen;
+
+static TankScreen* t = psram_array<TankScreen>(NUM_SCREENS);
+
+// ─── Helpers ────────────────────────────────────────────────────────────────
+static lv_obj_t* screen_obj(int n) {
+    switch (n) {
+        case 0: return ui_Screen1;  case 1: return ui_Screen2;
+        case 2: return ui_Screen3;  case 3: return ui_Screen4;
+        case 4: return ui_Screen5;  default: return NULL;
+    }
+}
+
+static lv_color_t parse_color(const char* hex, lv_color_t fallback) {
+    if (!hex || hex[0] != '#') return fallback;
+    unsigned int r, g, b;
+    if (sscanf(hex, "#%02x%02x%02x", &r, &g, &b) == 3)
+        return lv_color_make((uint8_t)r, (uint8_t)g, (uint8_t)b);
+    return fallback;
+}
+
+static lv_obj_t* make_box(lv_obj_t* parent, int x, int y, int w, int h, lv_color_t bg,
+                          int radius, int border, lv_color_t border_col) {
+    lv_obj_t* o = lv_obj_create(parent);
+    lv_obj_remove_style_all(o);
+    lv_obj_set_pos(o, x, y);
+    lv_obj_set_size(o, w, h);
+    lv_obj_set_style_bg_color(o, bg, 0);
+    lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(o, radius, 0);
+    lv_obj_set_style_border_width(o, border, 0);
+    lv_obj_set_style_border_color(o, border_col, 0);
+    lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    return o;
+}
+
+static lv_obj_t* make_label(lv_obj_t* parent, const lv_font_t* font, lv_color_t col, const char* txt) {
+    lv_obj_t* l = lv_label_create(parent);
+    lv_obj_set_style_text_font(l, font, 0);
+    lv_obj_set_style_text_color(l, col, 0);
+    lv_label_set_text(l, txt);
+    return l;
+}
+
+// Label centred on x, top at y, at most w wide (longer text ends in "...")
+static lv_obj_t* make_centered_label(lv_obj_t* parent, const lv_font_t* font, lv_color_t col,
+                                     int cx, int y, int w, const char* txt) {
+    lv_obj_t* l = make_label(parent, font, col, txt);
+    lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(l, w);
+    lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_pos(l, cx - w / 2, y);
+    return l;
+}
+
+static lv_obj_t* make_dashed_line(lv_obj_t* parent, lv_point_t* pts) {
+    lv_obj_t* l = lv_line_create(parent);
+    lv_line_set_points(l, pts, 2);
+    lv_obj_set_style_line_color(l, lv_color_white(), 0);
+    lv_obj_set_style_line_width(l, 2, 0);
+    lv_obj_set_style_line_dash_width(l, 6, 0);
+    lv_obj_set_style_line_dash_gap(l, 5, 0);
+    lv_obj_clear_flag(l, LV_OBJ_FLAG_CLICKABLE);
+    return l;
+}
+
+static void set_text(lv_obj_t* l, char* last, size_t n, const char* txt) {
+    if (!l || strncmp(last, txt, n) == 0) return;
+    strncpy(last, txt, n - 1);
+    last[n - 1] = '\0';
+    lv_label_set_text(l, txt);
+}
+
+// ─── Tank settings for a slot ───────────────────────────────────────────────
+typedef struct {
+    bool warn_high;      // waste: warn when full; supply: warn when low
+    float warn_pct;
+    float capacity_m3;   // NAN = unknown
+    TankReading r;
+    bool stale;
+} SlotView;
+
+static SlotView read_slot(int n, int slot) {
+    ScreenConfig* cfg = &screen_configs[n];
+    SlotView v;
+    memset(&v, 0, sizeof(v));
+    const char* path = tank_slot_path(cfg, slot);
+    tank_data_get(path, &v.r);
+    uint8_t dir = *tank_slot_warn_dir(cfg, slot);
+    v.warn_high = dir == TANK_WARN_HIGH || (dir != TANK_WARN_LOW && tank_type_warns_high(v.r.type));
+    float w = tank_slot_warn_pct(cfg, slot);
+    v.warn_pct = (w >= 1.0f && w <= 99.0f) ? w : (v.warn_high ? 80.0f : 25.0f);
+    v.capacity_m3 = v.r.capacity_m3;
+    float man_l = tank_slot_capacity_l(cfg, slot);
+    if (isnan(v.capacity_m3) && man_l > 0 && man_l < 1e6f) v.capacity_m3 = man_l / 1000.0f;
+    v.stale = isnan(v.r.level) || v.r.age_ms > TANK_STALE_MS;
+    return v;
+}
+
+static int8_t slot_state(const SlotView& v) {
+    if (v.stale) return ST_STALE;
+    float p = constrain(v.r.level, 0.0f, 1.0f) * 100.0f;
+    if (v.warn_high) {
+        if (p >= fmaxf(90.0f, v.warn_pct)) return ST_ALARM;
+        return p >= v.warn_pct ? ST_WARN : ST_OK;
+    }
+    if (p <= fminf(10.0f, v.warn_pct)) return ST_ALARM;
+    return p <= v.warn_pct ? ST_WARN : ST_OK;
+}
+
+static lv_color_t state_color(int8_t st, bool warn_high) {
+    switch (st) {
+        case ST_ALARM: return COL_ALARM;
+        case ST_WARN:  return COL_WARN;
+        case ST_OK:    return warn_high ? COL_OK_WASTE : COL_OK_SUPPLY;
+        default:       return COL_STALE;
+    }
+}
+
+static void pct_text(const SlotView& v, char* out, size_t n) {
+    if (v.stale) snprintf(out, n, "--");
+    else snprintf(out, n, "%d%%", (int)lroundf(constrain(v.r.level, 0.0f, 1.0f) * 100.0f));
+}
+
+// "58 L", or "58 / 80 L" when with_total
+static void vol_text(const SlotView& v, bool with_total, char* out, size_t n) {
+    out[0] = '\0';
+    if (v.stale || isnan(v.capacity_m3)) return;
+    String unit;
+    float now = convert_unit(constrain(v.r.level, 0.0f, 1.0f) * v.capacity_m3, String("m3"), unit);
+    if (with_total) {
+        String u2;
+        float total = convert_unit(v.capacity_m3, String("m3"), u2);
+        snprintf(out, n, "%.0f / %.0f %s", now, total, unit.c_str());
+    } else {
+        snprintf(out, n, "%.0f %s", now, unit.c_str());
+    }
+}
+
+// Fill height in px for a level (last known level when stale)
+static int fill_px(const SlotView& v, int h) {
+    if (isnan(v.r.level)) return 0;
+    return (int)lroundf(constrain(v.r.level, 0.0f, 1.0f) * h);
+}
+
+static void place_fill(lv_obj_t* fill, int x, int y, int w, int h, int px) {
+    // 4 px inside the frame; hidden when empty
+    int inner_h = h - 8;
+    int fh = px * inner_h / h;
+    if (fh <= 0) { lv_obj_add_flag(fill, LV_OBJ_FLAG_HIDDEN); return; }
+    lv_obj_clear_flag(fill, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_pos(fill, x + 4, y + 4 + inner_h - fh);
+    lv_obj_set_size(fill, w - 8, fh);
+}
+
+static void set_line_y(lv_obj_t* line, lv_point_t* pts, int x1, int x2, int y) {
+    pts[0].x = x1; pts[0].y = y;
+    pts[1].x = x2; pts[1].y = y;
+    lv_line_set_points(line, pts, 2);
+}
+
+// ─── Touch ──────────────────────────────────────────────────────────────────
+// Columns and the detail view sit above the screen's swipe overlay, so they pass
+// presses and releases on to it; a release that barely moved is a tap.
+static void touch_cb(lv_event_t* e) {
+    lv_event_code_t code = lv_event_get_code(e);
+    if (code != LV_EVENT_PRESSED && code != LV_EVENT_RELEASED) return;
+    intptr_t ud = (intptr_t)lv_event_get_user_data(e);
+    int n = (int)(ud >> 8), role = (int)(ud & 0xFF);
+    if (n < 0 || n >= NUM_SCREENS) return;
+    TankScreen& s = t[n];
+    lv_point_t p = {0, 0};
+    lv_indev_t* indev = lv_indev_get_act();
+    if (indev) lv_indev_get_point(indev, &p);
+    uint32_t now = millis();
+    if (code == LV_EVENT_PRESSED) {
+        s.press_pt = p;
+        s.press_ok = (now - s.last_release) >= TAP_BOUNCE_MS;   // contact bounce isn't a new tap
+    } else {
+        s.last_release = now;
+        if (s.press_ok && abs(p.x - s.press_pt.x) <= TAP_SLOP_PX && abs(p.y - s.press_pt.y) <= TAP_SLOP_PX) {
+            if (role == ROLE_DETAIL) s.det_close = true;
+            else s.det_open_col = role;
+        }
+    }
+    if (s.swipe) lv_event_send(s.swipe, code, lv_event_get_param(e));
+}
+
+static void make_touchable(lv_obj_t* obj, int n, int role) {
+    lv_obj_add_flag(obj, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_PRESS_LOCK);
+    lv_obj_clear_flag(obj, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICK_FOCUSABLE);
+    lv_obj_add_event_cb(obj, touch_cb, LV_EVENT_ALL, (void*)(intptr_t)((n << 8) | role));
+}
+
+// ─── Detail view ────────────────────────────────────────────────────────────
+static void detail_close(int n) {
+    TankScreen& s = t[n];
+    if (s.det) lv_obj_del(s.det);
+    s.det = s.det_fill = s.det_line = s.det_pct = s.det_vol = s.det_chart = NULL;
+    s.det_ser = NULL;
+    s.det_col = -1;
+}
+
+static void detail_chart_refresh(int n, const SlotView& v) {
+    TankScreen& s = t[n];
+    if (!s.det_chart || !s.det_ser) return;
+    static uint8_t hist[TANK_HIST_LEN];
+    const TankCol& c = s.col[s.det_col];
+    int got = tank_data_history(tank_slot_path(&screen_configs[n], c.slot), hist, TANK_HIST_LEN);
+    // Oldest on the left; samples not taken yet stay empty, "now" is the last point
+    for (int i = 0; i < TANK_HIST_LEN; i++) {
+        int h = i - (TANK_HIST_LEN - got);
+        lv_coord_t y = (h >= 0 && hist[h] != TANK_HIST_NONE) ? hist[h] : LV_CHART_POINT_NONE;
+        lv_chart_set_value_by_id(s.det_chart, s.det_ser, i, y);
+    }
+    lv_chart_set_value_by_id(s.det_chart, s.det_ser, TANK_HIST_LEN,
+        v.stale ? LV_CHART_POINT_NONE : (lv_coord_t)lroundf(constrain(v.r.level, 0.0f, 1.0f) * 100.0f));
+    lv_chart_refresh(s.det_chart);
+    s.det_chart_ms = millis();
+}
+
+static void detail_update(int n) {
+    TankScreen& s = t[n];
+    if (!s.det || s.det_col < 0) return;
+    SlotView v = read_slot(n, s.col[s.det_col].slot);
+    int8_t st = slot_state(v);
+    lv_color_t col = state_color(st, v.warn_high);
+    int px = fill_px(v, DET_TANK_H);
+    if (px != s.det_last_fill_px || st != s.det_last_state) {
+        place_fill(s.det_fill, DET_TANK_X, DET_TANK_Y, DET_TANK_W, DET_TANK_H, px);
+        lv_obj_set_style_bg_color(s.det_fill, col, 0);
+        lv_chart_set_series_color(s.det_chart, s.det_ser, v.stale ? COL_TEXT_DIM : col);
+        s.det_last_fill_px = px;
+        s.det_last_state = st;
+    }
+    char b[24];
+    pct_text(v, b, sizeof(b));
+    set_text(s.det_pct, s.det_last_pct, sizeof(s.det_last_pct), b);
+    vol_text(v, true, b, sizeof(b));
+    set_text(s.det_vol, s.det_last_vol, sizeof(s.det_last_vol), b);
+    if (millis() - s.det_chart_ms >= DETAIL_CHART_MS) detail_chart_refresh(n, v);
+}
+
+static void detail_open(int n, int ci) {
+    TankScreen& s = t[n];
+    if (ci < 0 || ci >= s.ncol) return;
+    detail_close(n);
+    const int slot = s.col[ci].slot;
+    const char* path = tank_slot_path(&screen_configs[n], slot);
+    SlotView v = read_slot(n, slot);
+
+    s.det = make_box(s.bg, 0, 0, 480, 480,
+                     parse_color(screen_configs[n].number_bg_color, lv_color_black()), 0, 0, COL_FRAME);
+    make_touchable(s.det, n, ROLE_DETAIL);
+    s.det_col = ci;
+
+    lv_obj_t* back = make_label(s.det, &inter_24, COL_TEXT_DIM, "< Tanks");
+    lv_obj_set_pos(back, 16, 14);
+    lv_obj_t* name = make_label(s.det, &inter_24, lv_color_white(), tank_display_name(n, slot, path).c_str());
+    lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(name, 280);
+    lv_obj_set_style_text_align(name, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_obj_set_pos(name, 480 - 16 - 280, 14);
+
+    make_box(s.det, DET_TANK_X, DET_TANK_Y, DET_TANK_W, DET_TANK_H, COL_FRAME_BG, 16, 3, lv_color_hex(0x555555));
+    s.det_fill = make_box(s.det, DET_TANK_X, DET_TANK_Y, DET_TANK_W, 1, COL_STALE, 12, 0, COL_FRAME);
+    s.det_pct = make_centered_label(s.det, &inter_48, lv_color_white(),
+                                    DET_TANK_X + DET_TANK_W / 2, DET_TANK_Y + DET_TANK_H + 6, 150, "--");
+    s.det_vol = make_centered_label(s.det, &inter_16, COL_TEXT_DIM,
+                                    DET_TANK_X + DET_TANK_W / 2, DET_TANK_Y + DET_TANK_H + 64, 150, "");
+
+    // Last 24 h, 0-100 %, grid every 25 %
+    s.det_chart = lv_chart_create(s.det);
+    lv_obj_set_pos(s.det_chart, DET_CHART_X, DET_TANK_Y);
+    lv_obj_set_size(s.det_chart, DET_CHART_W, DET_TANK_H);
+    lv_obj_set_style_bg_color(s.det_chart, lv_color_hex(0x0B0B0B), 0);
+    lv_obj_set_style_bg_opa(s.det_chart, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s.det_chart, 0, 0);
+    lv_obj_set_style_radius(s.det_chart, 0, 0);
+    lv_obj_set_style_pad_all(s.det_chart, 0, 0);
+    lv_obj_set_style_line_color(s.det_chart, lv_color_hex(0x262626), LV_PART_MAIN);
+    lv_obj_set_style_line_width(s.det_chart, 3, LV_PART_ITEMS);
+    lv_obj_set_style_size(s.det_chart, 0, LV_PART_INDICATOR);   // no point markers
+    lv_obj_clear_flag(s.det_chart, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_chart_set_type(s.det_chart, LV_CHART_TYPE_LINE);
+    lv_chart_set_div_line_count(s.det_chart, 5, 0);
+    lv_chart_set_range(s.det_chart, LV_CHART_AXIS_PRIMARY_Y, 0, 100);
+    lv_chart_set_point_count(s.det_chart, TANK_HIST_LEN + 1);
+    lv_chart_set_update_mode(s.det_chart, LV_CHART_UPDATE_MODE_SHIFT);
+    s.det_ser = lv_chart_add_series(s.det_chart, COL_TEXT_DIM, LV_CHART_AXIS_PRIMARY_Y);
+    lv_chart_set_all_value(s.det_chart, s.det_ser, LV_CHART_POINT_NONE);
+
+    int wy = DET_TANK_Y + (int)lroundf(DET_TANK_H * (1.0f - v.warn_pct / 100.0f));
+    s.det_line = make_dashed_line(s.det, s.det_line_pts);
+    set_line_y(s.det_line, s.det_line_pts, DET_TANK_X - 4, DET_CHART_X + DET_CHART_W, wy);
+    lv_obj_set_style_line_color(s.det_line, COL_ALARM, 0);
+
+    lv_obj_t* l = make_label(s.det, &inter_16, COL_TEXT_DIM, "-24 h");
+    lv_obj_set_pos(l, DET_CHART_X, DET_TANK_Y + DET_TANK_H + 8);
+    l = make_label(s.det, &inter_16, COL_TEXT_DIM, "now");
+    lv_obj_update_layout(l);
+    lv_obj_set_pos(l, DET_CHART_X + DET_CHART_W - lv_obj_get_width(l), DET_TANK_Y + DET_TANK_H + 8);
+    l = make_label(s.det, &inter_16, COL_TEXT_DIM, "last 24 hours");
+    lv_obj_update_layout(l);
+    lv_obj_set_pos(l, DET_CHART_X + (DET_CHART_W - lv_obj_get_width(l)) / 2, DET_TANK_Y + DET_TANK_H + 8);
+
+    s.det_last_fill_px = -1;
+    s.det_last_state = ST_NONE;
+    s.det_last_pct[0] = s.det_last_vol[0] = '\x01';   // force the first text update
+    s.det_opened = millis();
+    detail_update(n);
+    detail_chart_refresh(n, v);
+}
+
+// ─── Main view ──────────────────────────────────────────────────────────────
+void tank_display_create(int n) {
+    if (n < 0 || n >= NUM_SCREENS || !t) return;
+    tank_display_destroy(n);
+    lv_obj_t* scr = screen_obj(n);
+    if (!scr) return;
+    TankScreen& s = t[n];
+    ScreenConfig* cfg = &screen_configs[n];
+    s.det_col = -1;
+    s.det_open_col = -1;
+
+    s.bg = make_box(scr, 0, 0, 480, 480, parse_color(cfg->number_bg_color, lv_color_black()), 0, 0, COL_FRAME);
+
+    int slots[TANK_SLOTS];
+    s.ncol = 0;
+    for (int i = 0; i < TANK_SLOTS; i++)
+        if (tank_parse_path(tank_slot_path(cfg, i), NULL, NULL)) slots[s.ncol++] = i;
+
+    if (s.ncol == 0) {
+        lv_obj_t* l = make_label(s.bg, &inter_24, COL_TEXT_DIM, "No tanks set up.\nChoose them in the\nweb settings.");
+        lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_center(l);
+    }
+
+    const int nc = s.ncol;
+    const int gap = nc > 4 ? 12 : 20;
+    const int w = nc ? min(160, (440 - gap * (nc - 1)) / nc) : 0;
+    const int x0 = (480 - (nc * w + gap * (nc - 1))) / 2;
+    const lv_font_t* pct_font  = nc <= 3 ? &inter_48 : &inter_24;
+    const lv_font_t* name_font = nc <= 2 ? &inter_24 : &inter_16;
+    const int pct_y = nc <= 3 ? COL_Y - 66 : COL_Y - 36;
+    for (int i = 0; i < nc; i++) {
+        TankCol& c = s.col[i];
+        c.slot = slots[i];
+        c.x = x0 + i * (w + gap);
+        c.w = w;
+        const char* path = tank_slot_path(cfg, c.slot);
+        c.frame = make_box(s.bg, c.x, COL_Y, w, COL_H, COL_FRAME_BG, 12, 2, COL_FRAME);
+        c.fill  = make_box(s.bg, c.x, COL_Y, w, 1, COL_STALE, 9, 0, COL_FRAME);
+        c.line  = make_dashed_line(s.bg, c.line_pts);
+        c.pct   = make_centered_label(s.bg, pct_font, lv_color_white(), c.x + w / 2, pct_y, w + gap, "--");
+        c.name  = make_centered_label(s.bg, name_font, lv_color_hex(0xCCCCCC), c.x + w / 2,
+                                      COL_Y + COL_H + 10, w + gap - 4, tank_display_name(n, c.slot, path).c_str());
+        c.vol   = nc <= 4 ? make_centered_label(s.bg, &inter_16, COL_TEXT_DIM, c.x + w / 2,
+                                                COL_Y + COL_H + (nc <= 2 ? 42 : 34), w + gap - 4, "") : NULL;
+        // FULL / LOW badge across the middle of the column
+        c.badge = make_box(s.bg, c.x + 6, COL_Y + COL_H / 2 - 18, w - 12, 32, lv_color_black(), 6, 0, COL_FRAME);
+        lv_obj_set_style_bg_opa(c.badge, LV_OPA_60, 0);
+        lv_obj_t* bl = make_label(c.badge, nc > 4 ? &inter_16 : &inter_24, lv_color_white(), "FULL");
+        lv_obj_center(bl);
+        lv_obj_add_flag(c.badge, LV_OBJ_FLAG_HIDDEN);
+        // Tap target: the whole column strip
+        c.hit = lv_obj_create(s.bg);
+        lv_obj_remove_style_all(c.hit);
+        lv_obj_set_pos(c.hit, c.x - gap / 2, 0);
+        lv_obj_set_size(c.hit, w + gap, 480);
+        make_touchable(c.hit, n, i);
+        c.last_fill_px = -1;
+        c.last_state = ST_NONE;
+        c.last_pct[0] = c.last_vol[0] = '\x01';
+    }
+
+    // The screen's swipe overlay: a full-screen clickable plain object made by
+    // ui_ScreenN.c. Our touch objects forward to it so swipes still work.
+    lv_obj_update_layout(scr);
+    s.swipe = NULL;
+    for (uint32_t i = 0; i < lv_obj_get_child_cnt(scr); ++i) {
+        lv_obj_t* ch = lv_obj_get_child(scr, i);
+        if (ch != s.bg && lv_obj_check_type(ch, &lv_obj_class)
+            && lv_obj_has_flag(ch, LV_OBJ_FLAG_CLICKABLE)
+            && lv_obj_get_width(ch) >= 480 && lv_obj_get_height(ch) >= 480) {
+            s.swipe = ch;
+            break;
+        }
+    }
+    if (!s.swipe) Serial.println("[TANKS] swipe overlay not found");
+    s.last_update = 0;
+    tank_display_update(n);
+}
+
+void tank_display_destroy(int n) {
+    if (n < 0 || n >= NUM_SCREENS || !t) return;
+    if (t[n].bg) lv_obj_del(t[n].bg);
+    memset(&t[n], 0, sizeof(t[n]));
+    t[n].det_col = t[n].det_open_col = -1;
+}
+
+void tank_display_update(int n) {
+    if (n < 0 || n >= NUM_SCREENS || !t || !t[n].bg) return;
+    TankScreen& s = t[n];
+
+    if (s.det_close) { s.det_close = false; detail_close(n); }
+    if (s.det_open_col >= 0) { int c = s.det_open_col; s.det_open_col = -1; detail_open(n, c); }
+    if (s.det && millis() - s.det_opened > DETAIL_TIMEOUT_MS) detail_close(n);
+
+    uint32_t now = millis();
+    if (s.last_update && now - s.last_update < UPDATE_MS) return;
+    s.last_update = now;
+
+    if (s.det) { detail_update(n); return; }
+
+    for (int i = 0; i < s.ncol; i++) {
+        TankCol& c = s.col[i];
+        SlotView v = read_slot(n, c.slot);
+        int8_t st = slot_state(v);
+        int px = fill_px(v, COL_H);
+        if (px != c.last_fill_px || st != c.last_state) {
+            place_fill(c.fill, c.x, COL_Y, c.w, COL_H, px);
+            lv_obj_set_style_bg_color(c.fill, state_color(st, v.warn_high), 0);
+            int wy = COL_Y + (int)lroundf(COL_H * (1.0f - v.warn_pct / 100.0f));
+            set_line_y(c.line, c.line_pts, c.x - 4, c.x + c.w + 4, wy);
+            bool badge = st == ST_WARN || st == ST_ALARM;
+            if (badge) {
+                lv_label_set_text(lv_obj_get_child(c.badge, 0), v.warn_high ? "FULL" : "LOW");
+                lv_obj_clear_flag(c.badge, LV_OBJ_FLAG_HIDDEN);
+            } else {
+                lv_obj_add_flag(c.badge, LV_OBJ_FLAG_HIDDEN);
+            }
+            c.last_fill_px = px;
+            c.last_state = st;
+        }
+        char b[24];
+        pct_text(v, b, sizeof(b));
+        set_text(c.pct, c.last_pct, sizeof(c.last_pct), b);
+        if (c.vol) {
+            vol_text(v, s.ncol <= 2, b, sizeof(b));
+            set_text(c.vol, c.last_vol, sizeof(c.last_vol), b);
+        }
+    }
+}
