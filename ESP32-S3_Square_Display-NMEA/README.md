@@ -47,9 +47,9 @@ pick are shown, and the columns get narrower as you add more.
 - Each tank has two levels. At the warning level the bar turns orange with a
   HIGH or LOW badge; at the full or empty level it turns red with FULL or EMPTY.
   Dashed lines mark both, white for the warning and red for full or empty.
-- Blank levels use 80% warning and 90% full for gray and black water, and 25%
-  warning and 10% empty for fuel and water. "Warn when" Auto follows the fluid
-  type; Full or Low overrides it.
+- Blank levels use 65% warning and 85% full for gray and black water, 40%
+  warning and 20% empty for fuel, and 35% warning and 15% empty for water.
+  "Warn when" Auto follows the fluid type; Full or Low overrides it.
 - Volume shows under each tank when the tank sends its capacity, or when you
   enter one in litres.
 - A tank with no update for 30 seconds shows `--` and a grey fill.

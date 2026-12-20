@@ -2097,7 +2097,7 @@ void handle_gauges_screen() {
         flushHtml();
     }
     html += "</table>";
-    html += "<p style='color:#888;font-size:0.85em'>The bar turns orange at the warning level and red at the full or empty level. Left blank: waste tanks warn at 80% and are full at 90%, fuel and water warn at 25% and are empty at 10%. Auto warns when full for gray and black water, when low for everything else.</p>";
+    html += "<p style='color:#888;font-size:0.85em'>The bar turns orange at the warning level and red at the full or empty level. Left blank: waste tanks warn at 65% and are full at 85%, fuel warns at 40% and is empty at 20%, water warns at 35% and is empty at 15%. Auto warns when full for gray and black water, when low for everything else.</p>";
     } // end displayType == DISPLAY_TYPE_TANKS
     flushHtml();
 
