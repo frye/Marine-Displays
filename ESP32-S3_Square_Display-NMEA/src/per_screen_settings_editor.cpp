@@ -86,8 +86,8 @@ static ScreenDraft s_draft;
 static ScreenDraft s_original;
 static std::vector<FieldAction> s_actions;
 static int s_screen = 0;
-static int s_step = 0;
 static bool s_subpage = false;
+static lv_coord_t s_list_scroll = 0;
 static PageKind s_page_kind = PageKind::Calibration;
 static int s_page_gauge = 0;
 static int s_page_zone = 0;
@@ -109,7 +109,8 @@ static const char *kColorHex[] = {
     "#FF0000", "#FFAA00", "#64DCB4", "#324678"
 };
 
-static void render();
+static constexpr lv_coord_t kKeepScroll = -1;
+static void render(lv_coord_t scroll_y = kKeepScroll);
 static void open_picker(FieldAction *action);
 static void open_keyboard(FieldAction *action);
 static size_t string_capacity(const FieldAction &action);
@@ -687,11 +688,12 @@ static void apply_choice(FieldAction &action, const Choice &choice) {
 }
 
 static void open_subpage(PageKind page, int gauge, int zone = 0) {
+    if (!s_subpage) s_list_scroll = lv_obj_get_scroll_y(s_content);
     s_subpage = true;
     s_page_kind = page;
     s_page_gauge = gauge;
     s_page_zone = zone;
-    render();
+    render(0);
 }
 
 static void on_value_row(lv_event_t *event) {
@@ -970,37 +972,23 @@ static void on_zone_row(lv_event_t *event) {
 static void save_and_return();
 static void cancel_request();
 
-static void render_footer() {
-    lv_obj_t *previous = lv_btn_create(s_editor);
-    lv_obj_set_size(previous, 218, 56);
-    lv_obj_set_pos(previous, 16, 350);
-    style_button(previous);
-    lv_obj_t *previous_label = lv_label_create(previous);
-    lv_label_set_text(previous_label, s_subpage ? "< Back" : "< Previous");
-    lv_obj_center(previous_label);
-    lv_obj_add_event_cb(previous, [](lv_event_t *) {
-        if (s_subpage) {
-            s_subpage = false;
-        } else if (s_step > 0) {
-            --s_step;
-        }
-        render();
-    }, LV_EVENT_CLICKED, nullptr);
+static constexpr lv_coord_t kContentTop = 54;
+static constexpr lv_coord_t kListHeight = 352;
+static constexpr lv_coord_t kSubpageHeight = 288;
 
-    lv_obj_t *next = lv_btn_create(s_editor);
-    lv_obj_set_size(next, 218, 56);
-    lv_obj_set_pos(next, 246, 350);
-    style_button(next, true);
-    lv_obj_t *next_label = lv_label_create(next);
-    lv_label_set_text(next_label, s_subpage ? "Done" : "Next >");
-    lv_obj_center(next_label);
-    lv_obj_add_event_cb(next, [](lv_event_t *) {
-        if (s_subpage) s_subpage = false;
-        else if (s_step < 3) ++s_step;
-        render();
+static void render_footer() {
+    lv_obj_t *back = lv_btn_create(s_editor);
+    lv_obj_set_size(back, 448, 56);
+    lv_obj_set_pos(back, 16, 350);
+    style_button(back);
+    lv_obj_t *back_label = lv_label_create(back);
+    lv_label_set_text(back_label, "< Back");
+    lv_obj_center(back_label);
+    lv_obj_add_event_cb(back, [](lv_event_t *) {
+        s_subpage = false;
+        render(s_list_scroll);
     }, LV_EVENT_CLICKED, nullptr);
-    if (s_step == 0 && !s_subpage) lv_obj_add_state(previous, LV_STATE_DISABLED);
-    if (s_step == 3 && !s_subpage) lv_obj_add_state(next, LV_STATE_DISABLED);
+    lv_obj_add_flag(back, LV_OBJ_FLAG_HIDDEN);
 
     lv_obj_t *save = lv_btn_create(s_editor);
     lv_obj_set_size(save, 218, 56);
@@ -1021,11 +1009,18 @@ static void render_footer() {
     lv_obj_add_event_cb(cancel, [](lv_event_t *) { cancel_request(); }, LV_EVENT_CLICKED, nullptr);
 }
 
-static void render() {
+static void add_group(const char *title, const std::vector<FieldAction> &fields,
+                      size_t &next_action) {
+    if (fields.empty()) return;
+    add_section_title(title);
+    for (size_t i = 0; i < fields.size(); ++i) add_row(s_actions[next_action++]);
+}
+
+static void render(lv_coord_t scroll_y) {
     if (!s_editor || s_modal) return;
+    if (scroll_y == kKeepScroll) scroll_y = lv_obj_get_scroll_y(s_content);
     lv_obj_clean(s_content);
     s_actions.clear();
-    const char *group_names[] = {"Display type", "Data", "Style", "Setup"};
     lv_obj_t *heading = lv_obj_get_child(s_editor, 0);
     if (heading) {
         char text[64];
@@ -1039,22 +1034,15 @@ static void render() {
             else
                 snprintf(text, sizeof(text), "Screen %d - Zone %d", s_screen + 1, s_page_zone);
         } else {
-            snprintf(text, sizeof(text), "Screen %d - %s - %d/4", s_screen + 1,
-                     group_names[s_step], s_step + 1);
+            snprintf(text, sizeof(text), "Screen %d settings", s_screen + 1);
         }
         lv_label_set_text(heading, text);
     }
-    lv_obj_t *previous = lv_obj_get_child(s_editor, 2);
-    lv_obj_t *next = lv_obj_get_child(s_editor, 3);
-    if (previous && next) {
-        lv_obj_t *previous_label = lv_obj_get_child(previous, 0);
-        lv_obj_t *next_label = lv_obj_get_child(next, 0);
-        if (previous_label) lv_label_set_text(previous_label, s_subpage ? "< Back" : "< Previous");
-        if (next_label) lv_label_set_text(next_label, s_subpage ? "Done" : "Next >");
-        if (!s_subpage && s_step == 0) lv_obj_add_state(previous, LV_STATE_DISABLED);
-        else lv_obj_clear_state(previous, LV_STATE_DISABLED);
-        if (!s_subpage && s_step == 3) lv_obj_add_state(next, LV_STATE_DISABLED);
-        else lv_obj_clear_state(next, LV_STATE_DISABLED);
+    lv_obj_set_height(s_content, s_subpage ? kSubpageHeight : kListHeight);
+    lv_obj_t *back = lv_obj_get_child(s_editor, 2);
+    if (back) {
+        if (s_subpage) lv_obj_clear_flag(back, LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(back, LV_OBJ_FLAG_HIDDEN);
     }
 
     if (s_subpage) {
@@ -1078,27 +1066,36 @@ static void render() {
             make_actions(fields);
             for (FieldAction &action : s_actions) add_row(action);
         }
-    } else if (s_step == 0) {
-        std::vector<FieldAction> fields;
-        FieldAction &type = add_choice("Display type", offsetof(ScreenConfig, display_type),
-                                       ValueType::UInt8, fields);
-        for (int i = 0; i < 12; ++i) add_number_choice(type, kDisplayNames[i], i);
-        make_actions(fields);
-        for (FieldAction &action : s_actions) add_row(action);
-        add_section_title("Choose which instrument this screen shows.");
     } else {
-        std::vector<FieldAction> fields = s_step == 1 ? build_data_fields() :
-                                         s_step == 2 ? build_style_fields() : build_setup_fields();
-        make_actions(fields);
-        if (fields.empty()) add_section_title("No additional settings for this display type.");
-        for (FieldAction &action : s_actions) add_row(action);
-        if (s_step == 3 && s_draft.config.display_type == DISPLAY_TYPE_ATTITUDE) {
+        std::vector<FieldAction> type_fields;
+        FieldAction &type = add_choice("Display type", offsetof(ScreenConfig, display_type),
+                                       ValueType::UInt8, type_fields);
+        for (int i = 0; i < 12; ++i) add_number_choice(type, kDisplayNames[i], i);
+        const std::vector<FieldAction> data = build_data_fields();
+        const std::vector<FieldAction> style = build_style_fields();
+        const std::vector<FieldAction> setup = build_setup_fields();
+
+        std::vector<FieldAction> all = type_fields;
+        all.insert(all.end(), data.begin(), data.end());
+        all.insert(all.end(), style.begin(), style.end());
+        all.insert(all.end(), setup.begin(), setup.end());
+        make_actions(all);
+
+        size_t next_action = 0;
+        add_row(s_actions[next_action++]);
+        add_group("Data", data, next_action);
+        add_group("Style", style, next_action);
+        add_group("Setup", setup, next_action);
+        if (!setup.empty() && s_draft.config.display_type == DISPLAY_TYPE_ATTITUDE) {
             lv_obj_t *note = lv_label_create(s_content);
             lv_label_set_text(note, "Level and Clear level are device-wide actions; screen Cancel cannot undo them.");
             lv_obj_set_width(note, 440);
             lv_obj_set_style_text_color(note, color(0xBBC7D0), 0);
         }
     }
+
+    lv_obj_update_layout(s_content);
+    lv_obj_scroll_to_y(s_content, scroll_y, LV_ANIM_OFF);
 }
 
 static void return_to_screen(bool saved) {
@@ -1226,8 +1223,8 @@ static void init_screen() {
     lv_obj_set_style_text_font(heading, &inter_24, 0);
 
     s_content = lv_obj_create(s_editor);
-    lv_obj_set_size(s_content, 448, 296);
-    lv_obj_set_pos(s_content, 16, 54);
+    lv_obj_set_size(s_content, 448, kListHeight);
+    lv_obj_set_pos(s_content, 16, kContentTop);
     lv_obj_set_style_bg_opa(s_content, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(s_content, 0, 0);
     lv_obj_set_style_pad_all(s_content, 0, 0);
@@ -1264,8 +1261,8 @@ extern "C" void ui_screen_settings_editor_open(int screen_num) {
     s_original.gauge_paths[1] = s_draft.gauge_paths[1];
     for (int slot = 0; slot < 4; ++slot)
         s_original.labels[slot] = s_draft.labels[slot] = get_custom_label(s_screen, slot);
-    s_step = 0;
     s_subpage = false;
-    render();
+    s_list_scroll = 0;
+    render(0);
     lv_scr_load_anim(s_editor, LV_SCR_LOAD_ANIM_MOVE_TOP, 300, 0, false);
 }
