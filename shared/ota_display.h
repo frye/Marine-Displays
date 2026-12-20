@@ -17,14 +17,15 @@ public:
         lv_coord_t gap;  // Vertical offset of each line from the centre.
     };
 
-    // A non-zero wrap_width shows the message in the label font, wrapped to that width.
+    // A null message_font uses the value font; a non-zero wrap_width wraps the message.
     struct Text {
         const char* title;
         const char* message;
+        const lv_font_t* message_font;
         lv_coord_t wrap_width;
     };
 
-    static Text default_text() { return {"Firmware upgrade in progress...", "Please wait", 0}; }
+    static Text default_text() { return {"Firmware upgrade in progress...", "Please wait", nullptr, 0}; }
 
     OtaDisplay(const Style& style, void (*lock)() = nullptr, void (*unlock)() = nullptr,
                void (*backlight)(bool on) = nullptr, const Text& text = default_text())
@@ -56,10 +57,9 @@ public:
             if (text_.wrap_width > 0) {
                 lv_label_set_long_mode(wait, LV_LABEL_LONG_WRAP);
                 lv_obj_set_width(wait, text_.wrap_width);
-                style_label(wait, text_.message, style_.label_font, style_.gap);
-            } else {
-                style_label(wait, text_.message, style_.value_font, style_.gap);
             }
+            style_label(wait, text_.message, text_.message_font ? text_.message_font : style_.value_font,
+                        style_.gap);
             top_hidden_ = lv_obj_has_flag(lv_layer_top(), LV_OBJ_FLAG_HIDDEN);
             lv_obj_add_flag(lv_layer_top(), LV_OBJ_FLAG_HIDDEN);
             lv_scr_load(screen_);
