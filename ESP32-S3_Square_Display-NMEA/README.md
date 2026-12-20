@@ -44,9 +44,12 @@ pick are shown, and the columns get narrower as you add more.
 - Columns are grouped by fluid: water (and live well) in blue, then fuel
   (diesel, gasoline and oil) in yellow, then gray and black water in green.
   Tanks of the same kind keep the order you picked them in.
+- A small icon under each tank shows its fluid (drop, fuel pump, toilet, tap,
+  oil can or fish) in the tank's colour.
 - Each tank has two levels. At the warning level the bar turns orange with a
   HIGH or LOW badge; at the full or empty level it turns red with FULL or EMPTY.
-  Dashed lines mark both, white for the warning and red for full or empty.
+  Dashed lines inside the tank mark both, white for the warning and red for
+  full or empty.
 - Blank levels use 65% warning and 85% full for gray and black water, 40%
   warning and 20% empty for fuel, and 35% warning and 15% empty for water.
   "Warn when" Auto follows the fluid type; Full or Low overrides it.

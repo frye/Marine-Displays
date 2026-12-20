@@ -1,9 +1,9 @@
 // tank_display.cpp — Tanks screen.
 //
 //   Main view:   one column per configured tank, as wide as fits (1-6). The %
-//                sits above, the name and volume below. A dashed line marks the
-//                warning level; waste tanks show FULL at or above it, fuel and
-//                water show LOW at or below it. No update for 30 s shows "--"
+//                sits above; a fluid icon, the name and volume below. Dashed
+//                lines inside the tank mark the warning level (orange from there)
+//                and the full or empty level (red). No update for 30 s shows "--"
 //                and a grey fill.
 //   Detail view: tap a column. Small tank with % and volume on the left, the
 //                last 24 hours on the right. Tap anywhere, or wait 60 s, to go back.
@@ -11,6 +11,7 @@
 #include "psram_alloc.h"
 #include "tank_display.h"
 #include "tank_data.h"
+#include "tank_icons.h"
 #include "signalk_config.h"   // NUM_SCREENS
 #include "screen_config_c_api.h"
 #include "unit_convert.h"
@@ -20,7 +21,8 @@
 
 // ─── Geometry ───────────────────────────────────────────────────────────────
 #define COL_Y          80
-#define COL_H         300
+#define COL_H         290
+#define ICON_SIZE      32
 #define DET_TANK_X     30
 #define DET_TANK_Y     90
 #define DET_TANK_W    110
@@ -53,7 +55,7 @@ enum TankState : int8_t { ST_NONE = -1, ST_STALE, ST_OK, ST_WARN, ST_ALARM };
 typedef struct {
     int slot;
     int x, w;
-    lv_obj_t *frame, *fill, *line, *aline, *pct, *name, *vol, *badge, *hit;
+    lv_obj_t *frame, *fill, *line, *aline, *pct, *icon, *name, *vol, *badge, *hit;
     lv_point_t line_pts[2], aline_pts[2];
     int last_fill_px;        // -1 = not drawn yet
     int8_t last_state;
@@ -75,9 +77,9 @@ typedef struct {
     uint32_t tap_guard_until; // see TAP_GUARD_MS
     uint32_t drag_end;       // last release of a touch that moved, see TAP_AFTER_DRAG_MS
     // Detail view
-    lv_obj_t *det, *det_fill, *det_line, *det_aline, *det_pct, *det_vol, *det_chart;
+    lv_obj_t *det, *det_fill, *det_line, *det_aline, *det_cline, *det_caline, *det_pct, *det_vol, *det_chart;
     lv_chart_series_t* det_ser;
-    lv_point_t det_line_pts[2], det_aline_pts[2];
+    lv_point_t det_line_pts[2], det_aline_pts[2], det_cline_pts[2], det_caline_pts[2];
     int det_col;
     bool det_close;          // close on the next update (not inside the event)
     int det_open_col;        // open on the next update, -1 = none
@@ -232,6 +234,21 @@ static lv_color_t state_color(int8_t st, TankGroup group) {
     }
 }
 
+static lv_color_t group_color(TankGroup group) {
+    return state_color(ST_OK, group);
+}
+
+static const lv_img_dsc_t* tank_icon(uint8_t type) {
+    switch (type) {
+        case TANK_FUEL: case TANK_GASOLINE: return &tank_icon_fuel;
+        case TANK_OIL:                      return &tank_icon_oil;
+        case TANK_BLACK:                    return &tank_icon_black;
+        case TANK_GRAY:                     return &tank_icon_gray;
+        case TANK_LIVEWELL:                 return &tank_icon_livewell;
+        default:                            return &tank_icon_water;
+    }
+}
+
 static const char* badge_text(int8_t st, bool warn_high) {
     if (st == ST_ALARM) return warn_high ? "FULL" : "EMPTY";
     return warn_high ? "HIGH" : "LOW";
@@ -355,7 +372,7 @@ static void detail_close(int n) {
         lv_obj_del(s.det);
         s.tap_guard_until = millis() + TAP_GUARD_MS;
     }
-    s.det = s.det_fill = s.det_line = s.det_aline = s.det_pct = s.det_vol = s.det_chart = NULL;
+    s.det = s.det_fill = s.det_line = s.det_aline = s.det_cline = s.det_caline = s.det_pct = s.det_vol = s.det_chart = NULL;
     s.det_ser = NULL;
     s.det_col = -1;
 }
@@ -449,14 +466,21 @@ static void detail_open(int n, int ci) {
     s.det_ser = lv_chart_add_series(s.det_chart, COL_TEXT_DIM, LV_CHART_AXIS_PRIMARY_Y);
     lv_chart_set_all_value(s.det_chart, s.det_ser, LV_CHART_POINT_NONE);
 
+    // Level lines inside the tank, and the same levels across the chart
+    const int wy = level_y(DET_TANK_Y, DET_TANK_H, v.warn_pct);
+    const int ay = level_y(DET_TANK_Y, DET_TANK_H, v.alarm_pct);
     s.det_line = make_dashed_line(s.det, s.det_line_pts);
-    set_line_y(s.det_line, s.det_line_pts, DET_TANK_X - 4, DET_CHART_X + DET_CHART_W,
-               level_y(DET_TANK_Y, DET_TANK_H, v.warn_pct));
+    set_line_y(s.det_line, s.det_line_pts, DET_TANK_X + 4, DET_TANK_X + DET_TANK_W - 4, wy);
     lv_obj_set_style_line_color(s.det_line, COL_WARN, 0);
     s.det_aline = make_dashed_line(s.det, s.det_aline_pts);
-    set_line_y(s.det_aline, s.det_aline_pts, DET_TANK_X - 4, DET_CHART_X + DET_CHART_W,
-               level_y(DET_TANK_Y, DET_TANK_H, v.alarm_pct));
+    set_line_y(s.det_aline, s.det_aline_pts, DET_TANK_X + 4, DET_TANK_X + DET_TANK_W - 4, ay);
     lv_obj_set_style_line_color(s.det_aline, COL_ALARM, 0);
+    s.det_cline = make_dashed_line(s.det, s.det_cline_pts);
+    set_line_y(s.det_cline, s.det_cline_pts, DET_CHART_X, DET_CHART_X + DET_CHART_W, wy);
+    lv_obj_set_style_line_color(s.det_cline, COL_WARN, 0);
+    s.det_caline = make_dashed_line(s.det, s.det_caline_pts);
+    set_line_y(s.det_caline, s.det_caline_pts, DET_CHART_X, DET_CHART_X + DET_CHART_W, ay);
+    lv_obj_set_style_line_color(s.det_caline, COL_ALARM, 0);
 
     lv_obj_t* l = make_label(s.det, &inter_16, COL_TEXT_DIM, "-24 h");
     lv_obj_set_pos(l, DET_CHART_X, DET_TANK_Y + DET_TANK_H + 8);
@@ -521,10 +545,20 @@ void tank_display_create(int n) {
         c.aline = make_dashed_line(s.bg, c.aline_pts);
         lv_obj_set_style_line_color(c.aline, COL_ALARM, 0);
         c.pct   = make_centered_label(s.bg, pct_font, lv_color_white(), c.x + w / 2, pct_y, w + gap, "--");
+        // Fluid icon between the tank and its name, in the tank's colour
+        uint8_t type = TANK_WATER;
+        tank_parse_path(path, &type, NULL);
+        const int icon_y = COL_Y + COL_H + 6;
+        c.icon = lv_img_create(s.bg);
+        lv_img_set_src(c.icon, tank_icon(type));
+        lv_obj_set_pos(c.icon, c.x + (w - ICON_SIZE) / 2, icon_y);
+        lv_obj_set_style_img_recolor(c.icon, group_color(tank_group(type)), 0);
+        lv_obj_set_style_img_recolor_opa(c.icon, LV_OPA_COVER, 0);
+        const int name_y = icon_y + ICON_SIZE + 4;
         c.name  = make_centered_label(s.bg, name_font, lv_color_hex(0xCCCCCC), c.x + w / 2,
-                                      COL_Y + COL_H + 10, w + gap - 4, tank_display_name(n, c.slot, path).c_str());
+                                      name_y, w + gap - 4, tank_display_name(n, c.slot, path).c_str());
         c.vol   = nc <= 4 ? make_centered_label(s.bg, &inter_16, COL_TEXT_DIM, c.x + w / 2,
-                                                COL_Y + COL_H + (nc <= 2 ? 42 : 34), w + gap - 4, "") : NULL;
+                                                name_y + (nc <= 2 ? 30 : 22), w + gap - 4, "") : NULL;
         // HIGH / FULL or LOW / EMPTY badge across the middle of the column
         const int bi = nc > 4 ? 1 : 6;   // "EMPTY" only just fits a narrow column
         c.badge = make_box(s.bg, c.x + bi, COL_Y + COL_H / 2 - 18, w - 2 * bi, 32, lv_color_black(), 6, 0, COL_FRAME);
@@ -591,8 +625,9 @@ void tank_display_update(int n) {
         if (px != c.last_fill_px || st != c.last_state) {
             place_fill(c.fill, c.x, COL_Y, c.w, COL_H, px);
             lv_obj_set_style_bg_color(c.fill, state_color(st, v.group), 0);
-            set_line_y(c.line, c.line_pts, c.x - 4, c.x + c.w + 4, level_y(COL_Y, COL_H, v.warn_pct));
-            set_line_y(c.aline, c.aline_pts, c.x - 4, c.x + c.w + 4, level_y(COL_Y, COL_H, v.alarm_pct));
+            set_line_y(c.line, c.line_pts, c.x + 4, c.x + c.w - 4, level_y(COL_Y, COL_H, v.warn_pct));
+            set_line_y(c.aline, c.aline_pts, c.x + 4, c.x + c.w - 4, level_y(COL_Y, COL_H, v.alarm_pct));
+            lv_obj_set_style_img_recolor(c.icon, v.stale ? COL_STALE : group_color(v.group), 0);
             bool badge = st == ST_WARN || st == ST_ALARM;
             if (badge) {
                 lv_label_set_text(lv_obj_get_child(c.badge, 0), badge_text(st, v.warn_high));
