@@ -28,7 +28,8 @@ typedef enum {
         DISPLAY_TYPE_AIS = 8,         // AIS radar display
         DISPLAY_TYPE_ATTITUDE = 9,    // Attitude (pitch/roll) indicator
         DISPLAY_TYPE_ANCHOR = 10,     // Anchor alarm with map view
-        DISPLAY_TYPE_WIND = 11        // Wind: apparent/true wind and drift
+        DISPLAY_TYPE_WIND = 11,       // Wind: apparent/true wind and drift
+        DISPLAY_TYPE_TANKS = 12       // Tank levels: up to 6 columns
 } DisplayType;
 
 // Number display background type (uses bg_image field)
@@ -141,6 +142,52 @@ static inline int ais_hide_stationary_cfg(const ScreenConfig* cfg) {
 static inline void ais_set_hide_stationary_cfg(ScreenConfig* cfg, int on) {
 	if (on) cfg->graph_chart_type |= AIS_HIDE_STATIONARY_BIT;
 	else    cfg->graph_chart_type &= (uint8_t)~AIS_HIDE_STATIONARY_BIT;
+}
+
+// Tanks screens keep up to 6 tanks in fields the screen doesn't otherwise use,
+// so ScreenConfig keeps its saved size:
+//   source  quad_tl/tr/bl/br_path, dual_top_path, dual_bottom_path ("tank:<type>:<instance>", "" = unused)
+//   warning min[] read as 6 floats, in % (outside 1-99 = default for the fluid)
+//   manual capacity  max[] read as 6 floats, in litres (0 = only what the tank sends)
+//   warning direction  quad_*_font_size, dual_*_font_size (TANK_WARN_*)
+// The direction values don't overlap the font sizes (0-4) those fields hold
+// on other screens. Names and full / empty levels are kept separately
+// (tank_data.h), so they can't change how another display type looks.
+#define TANK_SLOTS       6
+#define TANK_WARN_AUTO   0x00   // from the fluid type: waste water high, fuel / water low
+#define TANK_WARN_HIGH   0x10
+#define TANK_WARN_LOW    0x20
+
+static inline char* tank_slot_path(ScreenConfig* c, int i) {
+	switch (i) {
+		case 0: return c->quad_tl_path;  case 1: return c->quad_tr_path;
+		case 2: return c->quad_bl_path;  case 3: return c->quad_br_path;
+		case 4: return c->dual_top_path; default: return c->dual_bottom_path;
+	}
+}
+
+static inline uint8_t* tank_slot_warn_dir(ScreenConfig* c, int i) {
+	switch (i) {
+		case 0: return &c->quad_tl_font_size;  case 1: return &c->quad_tr_font_size;
+		case 2: return &c->quad_bl_font_size;  case 3: return &c->quad_br_font_size;
+		case 4: return &c->dual_top_font_size; default: return &c->dual_bottom_font_size;
+	}
+}
+
+static inline float tank_slot_warn_pct(const ScreenConfig* c, int i) { return c->min[i / 5][i % 5]; }
+static inline void  tank_set_warn_pct(ScreenConfig* c, int i, float v) { c->min[i / 5][i % 5] = v; }
+static inline float tank_slot_capacity_l(const ScreenConfig* c, int i) { return c->max[i / 5][i % 5]; }
+static inline void  tank_set_capacity_l(ScreenConfig* c, int i, float v) { c->max[i / 5][i % 5] = v; }
+
+// Clear the tank settings, for a screen that has just become a Tanks screen
+// (the fields still hold the old screen's values).
+static inline void tank_cfg_reset(ScreenConfig* c) {
+	for (int i = 0; i < TANK_SLOTS; i++) {
+		tank_slot_path(c, i)[0] = '\0';
+		*tank_slot_warn_dir(c, i) = TANK_WARN_AUTO;
+		tank_set_warn_pct(c, i, 0);
+		tank_set_capacity_l(c, i, 0);
+	}
 }
 
 #ifdef __cplusplus

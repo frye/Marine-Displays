@@ -16,6 +16,7 @@
 #include "nmea2000_config.h"
 #include "screen_config_c_api.h"
 #include "signalk_config.h"
+#include "tank_data.h"
 #include "ui.h"
 #include "ui_Settings.h"
 
@@ -33,7 +34,8 @@ enum class ValueType : uint8_t {
     BitFlag,
     UInt8,
     Int,
-    Float
+    Float,
+    TankAlarm   // full / empty level, kept outside ScreenConfig (tank_data.h)
 };
 
 enum class ActionKind : uint8_t {
@@ -75,6 +77,7 @@ struct ScreenDraft {
     ScreenConfig config;
     String labels[4];
     String gauge_paths[2];
+    uint8_t tank_alarms[TANK_SLOTS];
 };
 
 static lv_obj_t *s_editor = nullptr;
@@ -84,6 +87,10 @@ static lv_obj_t *s_textarea = nullptr;
 static FieldAction *s_keyboard_action = nullptr;
 static ScreenDraft s_draft;
 static ScreenDraft s_original;
+// Tank fields as they were before the draft became a Tanks screen (see apply_choice)
+static ScreenConfig s_pre_tanks;
+static uint8_t s_pre_tanks_alarms[TANK_SLOTS];
+static bool s_tanks_reset = false;
 static std::vector<FieldAction> s_actions;
 static int s_screen = 0;
 static bool s_subpage = false;
@@ -94,7 +101,7 @@ static int s_page_zone = 0;
 
 static const char *kDisplayNames[] = {
     "Gauge", "Single Value", "Dual Value", "Quad Value", "Gauge + Value",
-    "Graph", "Compass", "Position", "AIS", "Attitude", "Anchor Alarm", "Wind"
+    "Graph", "Compass", "Position", "AIS", "Attitude", "Anchor Alarm", "Wind", "Tanks"
 };
 static const char *kFontNames[] = {
     "Small (48pt)", "Medium (72pt)", "Large (96pt)",
@@ -189,6 +196,7 @@ static String read_string(const FieldAction &action) {
 }
 
 static int32_t read_integer(const FieldAction &action) {
+    if (action.type == ValueType::TankAlarm) return s_draft.tank_alarms[action.index];
     const uint8_t *base = reinterpret_cast<const uint8_t *>(&s_draft.config) + action.offset;
     if (action.type == ValueType::BitFlag) {
         uint8_t value;
@@ -213,6 +221,10 @@ static float read_float(const FieldAction &action) {
 }
 
 static void write_integer(const FieldAction &action, int32_t value) {
+    if (action.type == ValueType::TankAlarm) {
+        s_draft.tank_alarms[action.index] = (value >= 1 && value <= 99) ? static_cast<uint8_t>(value) : 0;
+        return;
+    }
     uint8_t *destination = reinterpret_cast<uint8_t *>(&s_draft.config) + action.offset;
     if (action.type == ValueType::BitFlag) {
         uint8_t current;
@@ -479,6 +491,12 @@ static std::vector<FieldAction> build_data_fields() {
         case DISPLAY_TYPE_ANCHOR:
             add_path("Depth display", offsetof(ScreenConfig, number_path), fields);
             break;
+        case DISPLAY_TYPE_TANKS:
+            for (int i = 0; i < TANK_SLOTS; ++i) {
+                static const char *names[TANK_SLOTS] = {"Tank 1", "Tank 2", "Tank 3", "Tank 4", "Tank 5", "Tank 6"};
+                add_path(names[i], tank_slot_path(&s_draft.config, i) - (char *)&s_draft.config, fields);
+            }
+            break;
         case DISPLAY_TYPE_WIND:
             add_data_field("Bottom left", offsetof(ScreenConfig, quad_bl_path), SIZE_MAX,
                 offsetof(ScreenConfig, quad_bl_font_color), 2, fields, 2);
@@ -502,6 +520,7 @@ static std::vector<FieldAction> build_style_fields() {
         case DISPLAY_TYPE_POSITION:
         case DISPLAY_TYPE_AIS:
         case DISPLAY_TYPE_WIND:
+        case DISPLAY_TYPE_TANKS:
             add_color("Background color", offsetof(ScreenConfig, number_bg_color), fields);
             break;
         default:
@@ -567,10 +586,35 @@ static std::vector<FieldAction> build_setup_fields() {
             break;
         case DISPLAY_TYPE_ANCHOR:
             break;
+        case DISPLAY_TYPE_TANKS:
+            for (int i = 0; i < TANK_SLOTS; ++i) {
+                ScreenConfig *c = &s_draft.config;
+                if (!tank_parse_path(tank_slot_path(c, i), NULL, NULL)) continue;
+                char label[40];
+                snprintf(label, sizeof(label), "Tank %d warns when", i + 1);
+                FieldAction &dir = add_choice(label,
+                    (size_t)((char *)tank_slot_warn_dir(c, i) - (char *)c), ValueType::UInt8, fields);
+                add_number_choice(dir, "Auto (by fluid type)", TANK_WARN_AUTO);
+                add_number_choice(dir, "Full", TANK_WARN_HIGH);
+                add_number_choice(dir, "Low", TANK_WARN_LOW);
+                snprintf(label, sizeof(label), "Tank %d warning %% (0 = auto)", i + 1);
+                add_action(label, offsetof(ScreenConfig, min) + i * sizeof(float), ValueType::Float, fields);
+                snprintf(label, sizeof(label), "Tank %d full/empty %% (0 = auto)", i + 1);
+                add_action(label, 0, ValueType::TankAlarm, fields, false, false, i);
+                snprintf(label, sizeof(label), "Tank %d capacity L (0 = from tank)", i + 1);
+                add_action(label, offsetof(ScreenConfig, max) + i * sizeof(float), ValueType::Float, fields);
+            }
+            break;
         default:
             break;
     }
     return fields;
+}
+
+static bool is_tank_slot_offset(size_t offset) {
+    for (int i = 0; i < TANK_SLOTS; ++i)
+        if (offset == (size_t)(tank_slot_path(&s_draft.config, i) - (char *)&s_draft.config)) return true;
+    return false;
 }
 
 static void add_shared_data_options(FieldAction &action) {
@@ -604,6 +648,26 @@ static void configure_picker_options(FieldAction &action) {
             String current = field_value(action);
             if (current.length() && current != "Custom Color")
                 add_text_choice(action, current, current);
+        } else if (s_draft.config.display_type == DISPLAY_TYPE_TANKS && is_tank_slot_offset(action.offset)) {
+            add_text_choice(action, "None", "");
+            uint8_t types[TANK_MAX_SEEN], insts[TANK_MAX_SEEN];
+            const int seen = tank_data_seen(types, insts, TANK_MAX_SEEN);
+            for (int k = 0; k < seen; ++k)
+                add_text_choice(action, String(tank_type_name(types[k])) + " " + String(insts[k] + 1) + " (seen)",
+                                tank_make_path(types[k], insts[k]));
+            static const uint8_t kTypes[] = {TANK_BLACK, TANK_GRAY, TANK_WATER, TANK_FUEL,
+                                             TANK_GASOLINE, TANK_OIL, TANK_LIVEWELL};
+            for (uint8_t ty : kTypes)
+                for (uint8_t in = 0; in < 4; ++in)
+                    add_text_choice(action, String(tank_type_name(ty)) + " " + String(in + 1),
+                                    tank_make_path(ty, in));
+            String current = field_value(action);
+            if (current.length()) {
+                bool listed = false;
+                for (const Choice &choice : action.choices) listed |= choice.text == current;
+                if (!listed) add_text_choice(action, current, current);
+            }
+            return;
         } else if (action.type == ValueType::GaugePath ||
                    action.offset == offsetof(ScreenConfig, number_path) ||
                    action.offset == offsetof(ScreenConfig, dual_top_path) ||
@@ -683,7 +747,29 @@ static void apply_choice(FieldAction &action, const Choice &choice) {
         else if (action.type == ValueType::CustomLabel) s_draft.labels[action.index] = choice.text;
         else set_string(action.offset, choice.text, string_capacity(action));
     } else {
+        const bool type_change = action.offset == offsetof(ScreenConfig, display_type);
+        const int32_t old_type = type_change ? read_integer(action) : 0;
         write_integer(action, choice.number);
+        // The Tanks screen shares fields with other screens: clear them for a screen
+        // becoming a Tanks screen, and put them back if it changes away again.
+        if (type_change && choice.number != old_type) {
+            if (choice.number == DISPLAY_TYPE_TANKS) {
+                memcpy(&s_pre_tanks, &s_draft.config, sizeof(ScreenConfig));
+                memcpy(s_pre_tanks_alarms, s_draft.tank_alarms, sizeof(s_pre_tanks_alarms));
+                s_tanks_reset = true;
+                tank_cfg_reset(&s_draft.config);
+                memset(s_draft.tank_alarms, 0, sizeof(s_draft.tank_alarms));
+            } else if (old_type == DISPLAY_TYPE_TANKS && s_tanks_reset) {
+                for (int i = 0; i < TANK_SLOTS; ++i) {
+                    memcpy(tank_slot_path(&s_draft.config, i), tank_slot_path(&s_pre_tanks, i), 128);
+                    *tank_slot_warn_dir(&s_draft.config, i) = *tank_slot_warn_dir(&s_pre_tanks, i);
+                    tank_set_warn_pct(&s_draft.config, i, tank_slot_warn_pct(&s_pre_tanks, i));
+                    tank_set_capacity_l(&s_draft.config, i, tank_slot_capacity_l(&s_pre_tanks, i));
+                }
+                memcpy(s_draft.tank_alarms, s_pre_tanks_alarms, sizeof(s_pre_tanks_alarms));
+                s_tanks_reset = false;
+            }
+        }
     }
 }
 
@@ -781,12 +867,14 @@ static void finish_keyboard(bool save) {
                 return;
             }
             write_float(action, value);
-        } else if (action.type == ValueType::UInt8 || action.type == ValueType::Int) {
+        } else if (action.type == ValueType::UInt8 || action.type == ValueType::Int ||
+                   action.type == ValueType::TankAlarm) {
             char *end = nullptr;
             const long value = strtol(input.c_str(), &end, 10);
             if (end == input.c_str() || *end != '\0' ||
                 (action.type == ValueType::Int && action.label.indexOf("angle") >= 0 &&
-                 (value < -360 || value > 360))) {
+                 (value < -360 || value > 360)) ||
+                (action.type == ValueType::TankAlarm && (value < 0 || value > 99))) {
                 lv_textarea_set_placeholder_text(s_textarea, "Enter a valid value");
                 return;
             }
@@ -841,7 +929,7 @@ static void open_keyboard(FieldAction *action) {
     lv_obj_set_pos(keyboard, 16, 104);
     lv_keyboard_set_textarea(keyboard, s_textarea);
     bool numeric = action->type == ValueType::UInt8 || action->type == ValueType::Int ||
-                   action->type == ValueType::Float;
+                   action->type == ValueType::Float || action->type == ValueType::TankAlarm;
     lv_keyboard_set_mode(keyboard, numeric ? LV_KEYBOARD_MODE_NUMBER : LV_KEYBOARD_MODE_TEXT_LOWER);
 
     lv_obj_t *cancel = lv_btn_create(s_modal);
@@ -1070,7 +1158,7 @@ static void render(lv_coord_t scroll_y) {
         std::vector<FieldAction> type_fields;
         FieldAction &type = add_choice("Display type", offsetof(ScreenConfig, display_type),
                                        ValueType::UInt8, type_fields);
-        for (int i = 0; i < 12; ++i) add_number_choice(type, kDisplayNames[i], i);
+        for (int i = 0; i <= DISPLAY_TYPE_TANKS; ++i) add_number_choice(type, kDisplayNames[i], i);
         const std::vector<FieldAction> data = build_data_fields();
         const std::vector<FieldAction> style = build_style_fields();
         const std::vector<FieldAction> setup = build_setup_fields();
@@ -1117,6 +1205,7 @@ static void save_and_return() {
             result == ScreenSettingsSave::RecoveryFailed ? "Storage recovery failed" : "Save failed - retry Save");
         return;
     }
+    if (s_draft.config.display_type == DISPLAY_TYPE_TANKS) tank_alarms_set(s_screen, s_draft.tank_alarms);
     return_to_screen(true);
 }
 
@@ -1198,7 +1287,7 @@ static bool has_unsaved_changes() {
         if (s_draft.labels[i] != s_original.labels[i]) return true;
     for (int i = 0; i < 2; ++i)
         if (s_draft.gauge_paths[i] != s_original.gauge_paths[i]) return true;
-    return false;
+    return memcmp(s_draft.tank_alarms, s_original.tank_alarms, sizeof(s_draft.tank_alarms)) != 0;
 }
 
 static void cancel_request() {
@@ -1261,6 +1350,9 @@ extern "C" void ui_screen_settings_editor_open(int screen_num) {
     s_original.gauge_paths[1] = s_draft.gauge_paths[1];
     for (int slot = 0; slot < 4; ++slot)
         s_original.labels[slot] = s_draft.labels[slot] = get_custom_label(s_screen, slot);
+    for (int i = 0; i < TANK_SLOTS; ++i)
+        s_original.tank_alarms[i] = s_draft.tank_alarms[i] = tank_alarm_get(s_screen, i);
+    s_tanks_reset = false;
     s_subpage = false;
     s_list_scroll = 0;
     render(0);

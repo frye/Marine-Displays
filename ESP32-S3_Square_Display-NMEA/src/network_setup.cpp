@@ -28,6 +28,7 @@
 #include <Update.h>
 #include <esp_ota_ops.h>
 #include "attitude_display.h"
+#include "tank_data.h"
 
 // ...existing code...
 
@@ -1515,7 +1516,7 @@ void handle_gauges_screen() {
     int displayType = screen_configs[s].display_type;
     if (config_server.hasArg("type")) {
         int t = config_server.arg("type").toInt();
-        if (t >= 0 && t <= 11) displayType = t;
+        if (t >= 0 && t <= DISPLAY_TYPE_TANKS) displayType = t;
     }
 
     Serial.printf("[GAUGES] fragment s=%d type=%d iRAM=%u\n", s, displayType,
@@ -1541,8 +1542,8 @@ void handle_gauges_screen() {
 
     // Display Type dropdown
     html += "<div style='margin-bottom:16px;'><label>Display Type: <select name='displaytype_" + String(s) + "' id='displaytype_" + String(s) + "' onchange='toggleGaugeConfig(" + String(s) + ")'>";
-    const char* dtNames[] = {"Gauge","Single Value","Dual Value","Quad Value","Gauge + Value","Graph","Compass","Position","AIS","Attitude","Anchor Alarm","Wind"};
-    for (int dt = 0; dt < 12; ++dt) {
+    const char* dtNames[] = {"Gauge","Single Value","Dual Value","Quad Value","Gauge + Value","Graph","Compass","Position","AIS","Attitude","Anchor Alarm","Wind","Tanks"};
+    for (int dt = 0; dt <= DISPLAY_TYPE_TANKS; ++dt) {
         html += "<option value='" + String(dt) + "'";
         if (displayType == dt) html += " selected";
         html += ">" + String(dtNames[dt]) + "</option>";
@@ -2027,6 +2028,79 @@ void handle_gauges_screen() {
         html += "</select></label></div>";
     }
     } // end displayType == DISPLAY_TYPE_ANCHOR
+
+    // ── Tanks config ─────────────────────────────────────────────────
+    if (displayType == DISPLAY_TYPE_TANKS) {
+    // A screen that isn't a Tanks screen yet still holds its old values in these fields
+    ScreenConfig tc = screen_configs[s];
+    const bool was_tanks = screen_configs[s].display_type == DISPLAY_TYPE_TANKS;
+    if (!was_tanks) tank_cfg_reset(&tc);
+    html += "<h4>Tanks Settings</h4>";
+    html += "<p style='color:#888;font-size:0.9em;margin:0 0 8px'>Tank levels from PGN 127505, picked by fluid type and instance, so two tanks of the same type each get their own column. "
+            "Only the tanks chosen here are shown (up to 6). Tap a tank on the display to see its last 24 hours. "
+            "Water is shown first in blue, then fuel in yellow, then waste in green. Waste tanks warn as they fill up, fuel and water as they run low. "
+            "Capacity is only needed if the tank doesn't send its own.</p>";
+    html += "<div style='margin-bottom:8px;'><label>Background Color: <input name='tank_bg_color_" + String(s) + "' type='color' value='" + String(screen_configs[s].number_bg_color[0] ? screen_configs[s].number_bg_color : "#000000") + "'></label></div>";
+    uint8_t seen_t[TANK_MAX_SEEN], seen_i[TANK_MAX_SEEN];
+    const int seen_n = tank_data_seen(seen_t, seen_i, TANK_MAX_SEEN);
+    html += "<p style='font-size:0.9em;margin:0 0 8px'>";
+    if (seen_n == 0) html += "No tanks heard on the network since the display started. You can still choose a fluid type and instance below.";
+    else html += "Tanks heard on the network are listed first.";
+    html += "</p>";
+    html += "<table style='border-collapse:collapse;font-size:0.9em'><tr><th>#</th><th>Tank</th><th>Name</th><th>Warn when</th><th>Warning %</th><th>Full / empty %</th><th>Capacity (L)</th></tr>";
+    for (int i = 0; i < TANK_SLOTS; i++) {
+        const String sfx = String(s) + "_" + String(i);
+        const String cur = String(tank_slot_path(&tc, i));
+        html += "<tr><td>" + String(i + 1) + "</td><td><select name='tank_src_" + sfx + "'>";
+        html += "<option value=''>None</option>";
+        bool listed = cur.length() == 0;
+        auto opt = [&](uint8_t ty, uint8_t in, const String& extra) {
+            String v = tank_make_path(ty, in);
+            html += "<option value='" + v + "'";
+            if (v == cur) { html += " selected"; listed = true; }
+            html += ">" + String(tank_type_name(ty)) + " " + String(in + 1) + " (instance " + String(in) + ")" + extra + "</option>";
+        };
+        if (seen_n) {
+            html += "<optgroup label='On the network'>";
+            for (int k = 0; k < seen_n; k++) {
+                TankReading r;
+                tank_data_get(tank_make_path(seen_t[k], seen_i[k]).c_str(), &r);
+                String extra = isnan(r.level) ? String("") : " - " + String((int)lroundf(r.level * 100)) + "%";
+                opt(seen_t[k], seen_i[k], extra);
+            }
+            html += "</optgroup>";
+        }
+        html += "<optgroup label='All'>";
+        static const uint8_t kTypes[] = {TANK_BLACK, TANK_GRAY, TANK_WATER, TANK_FUEL, TANK_GASOLINE, TANK_OIL, TANK_LIVEWELL};
+        for (uint8_t ty : kTypes)
+            for (uint8_t in = 0; in < 4; in++) {
+                bool on_net = false;
+                for (int k = 0; k < seen_n; k++) on_net |= seen_t[k] == ty && seen_i[k] == in;
+                if (!on_net) opt(ty, in, "");
+            }
+        html += "</optgroup>";
+        if (!listed) html += "<option value='" + label_attr(cur) + "' selected>" + label_attr(cur) + "</option>";
+        html += "</select></td>";
+        html += "<td><input type='text' maxlength='24' name='tank_name_" + sfx + "' placeholder='e.g. Fwd head' value='" + label_attr(String(tank_name_get(s, i))) + "' style='width:110px'></td>";
+        const uint8_t dir = *tank_slot_warn_dir(&tc, i);
+        html += "<td><select name='tank_dir_" + sfx + "'>";
+        html += "<option value='0'" + String(dir != TANK_WARN_HIGH && dir != TANK_WARN_LOW ? " selected" : "") + ">Auto</option>";
+        html += "<option value='16'" + String(dir == TANK_WARN_HIGH ? " selected" : "") + ">Full</option>";
+        html += "<option value='32'" + String(dir == TANK_WARN_LOW ? " selected" : "") + ">Low</option>";
+        html += "</select></td>";
+        const float w = tank_slot_warn_pct(&tc, i);
+        html += "<td><input type='number' min='0' max='99' step='1' name='tank_warn_" + sfx + "' placeholder='auto' value='" + String(w >= 1 && w <= 99 ? String((int)lroundf(w)) : String("")) + "' style='width:60px'></td>";
+        const int a = was_tanks ? tank_alarm_get(s, i) : 0;
+        html += "<td><input type='number' min='0' max='99' step='1' name='tank_alarm_" + sfx + "' placeholder='auto' value='" + String(a >= 1 && a <= 99 ? String(a) : String("")) + "' style='width:60px'></td>";
+        const float cap = tank_slot_capacity_l(&tc, i);
+        char cap_txt[16] = "";
+        if (cap > 0 && cap < 1e6f) snprintf(cap_txt, sizeof(cap_txt), "%.7g", cap);  // keeps fractions
+        html += "<td><input type='number' min='0' step='any' name='tank_cap_" + sfx + "' placeholder='from tank' value='" + String(cap_txt) + "' style='width:80px'></td></tr>";
+        flushHtml();
+    }
+    html += "</table>";
+    html += "<p style='color:#888;font-size:0.85em'>The bar turns orange at the warning level and red at the full or empty level. Left blank: waste tanks warn at 65% and are full at 85%, fuel and water warn at 40% and are empty at 20%. Auto warns when full for gray and black water, when low for everything else.</p>";
+    } // end displayType == DISPLAY_TYPE_TANKS
     flushHtml();
 
     // Send the entire fragment in one response with Content-Length.
@@ -2296,6 +2370,46 @@ void handle_save_gauges() {
                         };
                         saveWindField("bl", screen_configs[s].quad_bl_path, screen_configs[s].quad_bl_font_color);
                         saveWindField("br", screen_configs[s].quad_br_path, screen_configs[s].quad_br_font_color);
+                    }
+
+                    // Save tank screen settings — only for TANKS screens (shares the quad/dual
+                    // path, font size and zone fields; see screen_config_c_api.h)
+                    if (screen_configs[s].display_type == DISPLAY_TYPE_TANKS &&
+                        config_server.hasArg("tank_src_" + String(s) + "_0")) {
+                        String bgk = "tank_bg_color_" + String(s);
+                        if (config_server.hasArg(bgk)) {
+                            strncpy(screen_configs[s].number_bg_color, config_server.arg(bgk).c_str(), 7);
+                            screen_configs[s].number_bg_color[7] = '\0';
+                        }
+                        String names[TANK_SLOTS];
+                        uint8_t alarms[TANK_SLOTS] = {};
+                        for (int i = 0; i < TANK_SLOTS; i++) {
+                            const String sfx = String(s) + "_" + String(i);
+                            String src = config_server.arg("tank_src_" + sfx);
+                            src.trim();
+                            if (!tank_parse_path(src.c_str(), NULL, NULL)) src = "";
+                            char* path = tank_slot_path(&screen_configs[s], i);
+                            strncpy(path, src.c_str(), 127);
+                            path[127] = '\0';
+                            int dir = config_server.arg("tank_dir_" + sfx).toInt();
+                            *tank_slot_warn_dir(&screen_configs[s], i) =
+                                (dir == TANK_WARN_HIGH || dir == TANK_WARN_LOW) ? (uint8_t)dir : TANK_WARN_AUTO;
+                            String wv = config_server.arg("tank_warn_" + sfx);
+                            wv.trim();
+                            float w = wv.length() ? wv.toFloat() : 0;
+                            tank_set_warn_pct(&screen_configs[s], i, (w >= 1 && w <= 99) ? w : 0);
+                            String av = config_server.arg("tank_alarm_" + sfx);
+                            av.trim();
+                            int a = av.length() ? av.toInt() : 0;
+                            alarms[i] = (a >= 1 && a <= 99) ? (uint8_t)a : 0;
+                            String cv = config_server.arg("tank_cap_" + sfx);
+                            cv.trim();
+                            float cap = cv.length() ? cv.toFloat() : 0;
+                            tank_set_capacity_l(&screen_configs[s], i, (cap > 0 && cap < 1e6f) ? cap : 0);
+                            names[i] = config_server.arg("tank_name_" + sfx);
+                        }
+                        tank_names_set(s, names);
+                        tank_alarms_set(s, alarms);
                     }
 
                     // Save quad display settings (TL, TR, BL, BR)
@@ -3457,7 +3571,7 @@ void handle_needles_page() {
     html += "<form method='POST' action='/save-needles'>";
     // Screen/gauge selectors. Changing either reloads the page so the fields
     // show that needle's settings (otherwise Save would copy the old values).
-    static const char* const dtNames[] = {"Gauge","Single Value","Dual Value","Quad Value","Gauge + Value","Graph","Compass","Position","AIS","Attitude","Anchor Alarm","Wind"};
+    static const char* const dtNames[] = {"Gauge","Single Value","Dual Value","Quad Value","Gauge + Value","Graph","Compass","Position","AIS","Attitude","Anchor Alarm","Wind","Tanks"};
     const int dtCount = sizeof(dtNames) / sizeof(dtNames[0]);
     auto typeName = [&](int s) -> String {
         int t = screen_configs[s].display_type;

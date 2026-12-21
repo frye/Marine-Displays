@@ -11,6 +11,7 @@
 #include "network_setup.h"      // get_signalk_path_by_index (reused for N2K field mapping)
 
 #include "ais_display.h"            // ais_n2k_update_position/name
+#include "tank_data.h"              // every tank by type + instance, for the Tanks screen
 #include "NMEA2000_esp32_twai.h"  // Our local TWAI driver for ESP32-S3
 #include "n2k_gateway.h"          // Optional: same data from a WiFi gateway
 #include <Preferences.h>
@@ -767,6 +768,10 @@ static void handle_fluid_level(const tN2kMsg& msg) {           // PGN 127505
     tN2kFluidType type;
     double level, capacity;
     if (ParseN2kFluidLevel(msg, instance, type, level, capacity)) {
+        // Every tank, by fluid type and instance, for the Tanks screen
+        tank_data_note((uint8_t)type, instance,
+                       N2kIsNA(level) ? NAN : (float)(level / 100.0),
+                       N2kIsNA(capacity) ? NAN : (float)(capacity / 1000.0));
         // Instance 1 also has its own "2" fields (see route_inst)
         g_cur_inst = instance;
         if (!N2kIsNA(level)) {
