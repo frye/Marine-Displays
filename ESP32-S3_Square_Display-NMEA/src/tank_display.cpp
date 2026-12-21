@@ -86,6 +86,8 @@ typedef struct {
     uint32_t det_opened, det_chart_ms;
     int det_last_fill_px;
     int8_t det_last_state;
+    lv_coord_t det_last_live_point;
+    bool det_live_point_set;
     char det_last_pct[8], det_last_vol[24];
 } TankScreen;
 
@@ -377,6 +379,16 @@ static void detail_close(int n) {
     s.det_col = -1;
 }
 
+static void detail_chart_update_current(TankScreen& s, const SlotView& v) {
+    if (!s.det_chart || !s.det_ser) return;
+    const lv_coord_t point = v.stale ? LV_CHART_POINT_NONE
+        : (lv_coord_t)lroundf(constrain(v.r.level, 0.0f, 1.0f) * 100.0f);
+    if (s.det_live_point_set && point == s.det_last_live_point) return;
+    lv_chart_set_value_by_id(s.det_chart, s.det_ser, TANK_HIST_LEN, point);
+    s.det_last_live_point = point;
+    s.det_live_point_set = true;
+}
+
 static void detail_chart_refresh(int n, const SlotView& v) {
     TankScreen& s = t[n];
     if (!s.det_chart || !s.det_ser) return;
@@ -389,8 +401,7 @@ static void detail_chart_refresh(int n, const SlotView& v) {
         lv_coord_t y = (h >= 0 && hist[h] != TANK_HIST_NONE) ? hist[h] : LV_CHART_POINT_NONE;
         lv_chart_set_value_by_id(s.det_chart, s.det_ser, i, y);
     }
-    lv_chart_set_value_by_id(s.det_chart, s.det_ser, TANK_HIST_LEN,
-        v.stale ? LV_CHART_POINT_NONE : (lv_coord_t)lroundf(constrain(v.r.level, 0.0f, 1.0f) * 100.0f));
+    detail_chart_update_current(s, v);
     lv_chart_refresh(s.det_chart);
     s.det_chart_ms = millis();
 }
@@ -414,6 +425,7 @@ static void detail_update(int n) {
     set_text(s.det_pct, s.det_last_pct, sizeof(s.det_last_pct), b);
     vol_text(v, true, b, sizeof(b));
     set_text(s.det_vol, s.det_last_vol, sizeof(s.det_last_vol), b);
+    detail_chart_update_current(s, v);
     if (millis() - s.det_chart_ms >= DETAIL_CHART_MS) detail_chart_refresh(n, v);
 }
 
@@ -493,6 +505,7 @@ static void detail_open(int n, int ci) {
 
     s.det_last_fill_px = -1;
     s.det_last_state = ST_NONE;
+    s.det_live_point_set = false;
     s.det_last_pct[0] = s.det_last_vol[0] = '\x01';   // force the first text update
     s.det_opened = millis();
     detail_update(n);
@@ -557,6 +570,7 @@ void tank_display_create(int n) {
         const int name_y = icon_y + ICON_SIZE + 4;
         c.name  = make_centered_label(s.bg, name_font, lv_color_hex(0xCCCCCC), c.x + w / 2,
                                       name_y, w + gap - 4, tank_display_name(n, c.slot, path).c_str());
+        lv_obj_set_height(c.name, name_font->line_height);
         c.vol   = nc <= 4 ? make_centered_label(s.bg, &inter_16, COL_TEXT_DIM, c.x + w / 2,
                                                 name_y + (nc <= 2 ? 30 : 22), w + gap - 4, "") : NULL;
         // HIGH / FULL or LOW / EMPTY badge across the middle of the column
