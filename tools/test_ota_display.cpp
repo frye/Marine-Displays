@@ -22,6 +22,7 @@ int main() {
     assert(lines[0]->font == &label_font && lines[0]->color == 9 && lines[0]->y == -24);
     assert(lines[1]->text == "Please wait");
     assert(lines[1]->font == &value_font && lines[1]->color == 9 && lines[1]->y == 24);
+    assert(!lines[1]->wrap);
     assert(top_layer.hidden);
     assert(!timers_enabled);
     assert((calls == std::vector<std::string>{"load", "flush", "pause"}));
@@ -75,5 +76,15 @@ int main() {
     assert((backlight == std::vector<bool>{false, true}));
     lit.finish();
     assert(backlight.size() == 2);
+
+    // Boards can replace the text and give the wrapped message its own font.
+    lv_font_t small_font;
+    OtaDisplay worded(style, nullptr, nullptr, nullptr, {"Title", "Long message", &small_font, 400});
+    assert(worded.begin());
+    auto& custom = active_screen->children;
+    assert(custom[0]->text == "Title" && custom[0]->font == &label_font);
+    assert(custom[1]->text == "Long message" && custom[1]->font == &small_font);
+    assert(custom[1]->wrap && custom[1]->width == 400 && custom[1]->y == 24);
+    worded.finish();
     std::cout << "OTA display lifecycle tests passed\n";
 }
