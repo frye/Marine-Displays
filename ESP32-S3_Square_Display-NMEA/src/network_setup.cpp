@@ -2089,7 +2089,9 @@ void handle_gauges_screen() {
         html += "<option value='32'" + String(dir == TANK_WARN_LOW ? " selected" : "") + ">Low</option>";
         html += "</select></td>";
         const float w = tank_slot_warn_pct(&tc, i);
-        html += "<td><input type='number' min='0' max='99' step='1' name='tank_warn_" + sfx + "' placeholder='auto' value='" + String(w >= 1 && w <= 99 ? String((int)lroundf(w)) : String("")) + "' style='width:60px'></td>";
+        char warn_pct_txt[16] = "";
+        if (w >= 1 && w <= 99) snprintf(warn_pct_txt, sizeof(warn_pct_txt), "%.9g", w);
+        html += "<td><input type='number' min='0' max='99' step='any' name='tank_warn_" + sfx + "' placeholder='auto' value='" + String(warn_pct_txt) + "' style='width:60px'></td>";
         const int a = was_tanks ? tank_alarm_get(s, i) : 0;
         html += "<td><input type='number' min='0' max='99' step='1' name='tank_alarm_" + sfx + "' placeholder='auto' value='" + String(a >= 1 && a <= 99 ? String(a) : String("")) + "' style='width:60px'></td>";
         const float cap = tank_slot_capacity_l(&tc, i);
