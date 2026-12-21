@@ -110,6 +110,7 @@ This folder contains files and documentation for building the ESP32-S3 based squ
 
 Contents:
 - PlatformIO project sources (refer to root `src/`)
+- [Printable V4 wall enclosure with an M12 backplate](wall-enclosure/README.md)
 
 Build and upload instructions:
 1. Install PlatformIO and required toolchains.
