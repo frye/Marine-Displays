@@ -637,7 +637,8 @@ void tank_display_update(int n) {
             lv_obj_set_style_bg_color(c.fill, col, 0);
             set_line_y(c.line, c.line_pts, c.x + 4, c.x + c.w - 4, level_y(COL_Y, COL_H, v.warn_pct));
             set_line_y(c.aline, c.aline_pts, c.x + 4, c.x + c.w - 4, level_y(COL_Y, COL_H, v.alarm_pct));
-            lv_obj_set_style_img_recolor(c.icon, col, 0);
+            const lv_color_t icon_color = isnan(v.r.level) ? state_color(s.palette, ST_OK, v.group) : col;
+            lv_obj_set_style_img_recolor(c.icon, icon_color, 0);
             bool badge = st == ST_WARN || st == ST_ALARM;
             if (badge) {
                 lv_label_set_text(lv_obj_get_child(c.badge, 0), badge_text(st, v.warn_high));

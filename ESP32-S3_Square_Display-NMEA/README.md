@@ -46,7 +46,8 @@ pick are shown, and the columns get narrower as you add more.
   yellow and green, respectively.
   Tanks of the same kind keep the order you picked them in.
 - A small icon under each tank shows its fluid (drop, fuel pump, toilet, tap,
-  oil can or fish) and always matches that tank's fill color.
+  oil can or fish). It uses the configured fluid color before the first
+  reading, then follows the fill color once a reading arrives.
 - At the warning level both turn orange by default with a HIGH or LOW badge.
   At the full or empty level both turn red by default with FULL or EMPTY.
   Change any of these five colors per Tanks screen in the web settings or in
@@ -58,7 +59,9 @@ pick are shown, and the columns get narrower as you add more.
   "Warn when" Auto follows the fluid type; Full or Low overrides it.
 - Volume shows under each tank when the tank sends its capacity, or when you
   enter one in litres.
-- A tank with no update for 30 seconds shows `--` and a grey icon.
+- The level shows `--` until the first reading. If a previously received
+  reading goes stale after 30 seconds, the level returns to `--` and the
+  fill and icon turn grey.
 - Tap a tank for the detail view: the tank with its volume and a chart of the
   last 24 hours (one sample every 5 minutes, kept in memory until the display
   restarts). Tap again, or wait a minute, to go back.
