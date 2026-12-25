@@ -1414,7 +1414,7 @@ void handle_gauges_page() {
     html += "  fetch('/save-gauges',{method:'POST',\n";
     html += "    headers:{'Content-Type':'application/x-www-form-urlencoded'},\n";
     html += "    body:params})\n";
-    html += "  .then(function(r){return r.json();})\n";
+    html += "  .then(function(r){if(r.ok)return r.json();return r.text().then(function(msg){throw new Error(msg);});})\n";
     html += "  .then(function(j){\n";
     html += "    if(btn){btn.disabled=false;btn.value='Saved!';\n";
     html += "    setTimeout(function(){btn.value='Apply (no reboot)';},2000);}\n";
@@ -2038,9 +2038,16 @@ void handle_gauges_screen() {
     html += "<h4>Tanks Settings</h4>";
     html += "<p style='color:#888;font-size:0.9em;margin:0 0 8px'>Tank levels from PGN 127505, picked by fluid type and instance, so two tanks of the same type each get their own column. "
             "Only the tanks chosen here are shown (up to 6). Tap a tank on the display to see its last 24 hours. "
-            "Water is shown first in blue, then fuel in yellow, then waste in green. Waste tanks warn as they fill up, fuel and water as they run low. "
+            "Water is shown first, then fuel, then waste. Waste tanks warn as they fill up, fuel and water as they run low. "
             "Capacity is only needed if the tank doesn't send its own.</p>";
     html += "<div style='margin-bottom:8px;'><label>Background Color: <input name='tank_bg_color_" + String(s) + "' type='color' value='" + String(screen_configs[s].number_bg_color[0] ? screen_configs[s].number_bg_color : "#000000") + "'></label></div>";
+    const TankPalette palette = tank_palette_get(s);
+    for (int i = 0; i < TANK_COLOR_COUNT; ++i) {
+        char hex[8];
+        tank_format_color(palette.rgb[i], hex);
+        html += "<div style='margin-bottom:8px;'><label>" + String(tank_color_labels[i]) +
+                ": <input name='tank_color_" + String(s) + "_" + String(i) + "' type='color' value='" + hex + "'></label></div>";
+    }
     uint8_t seen_t[TANK_MAX_SEEN], seen_i[TANK_MAX_SEEN];
     const int seen_n = tank_data_seen(seen_t, seen_i, TANK_MAX_SEEN);
     html += "<p style='font-size:0.9em;margin:0 0 8px'>";
@@ -2101,7 +2108,7 @@ void handle_gauges_screen() {
         flushHtml();
     }
     html += "</table>";
-    html += "<p style='color:#888;font-size:0.85em'>The bar turns orange at the warning level and red at the full or empty level. Left blank: waste tanks warn at 65% and are full at 85%, fuel and water warn at 40% and are empty at 20%. Auto warns when full for gray and black water, when low for everything else.</p>";
+    html += "<p style='color:#888;font-size:0.85em'>Bars and icons use the warning and full / empty colors at their respective levels. Left blank: waste tanks warn at 65% and are full at 85%, fuel and water warn at 40% and are empty at 20%. Auto warns when full for gray and black water, when low for everything else.</p>";
     } // end displayType == DISPLAY_TYPE_TANKS
     flushHtml();
 
@@ -2145,6 +2152,33 @@ void handle_save_gauges() {
         Serial.printf("[SAVE] POST args=%d, save_screen=%d\n", config_server.args(), save_only);
         int s_start = (save_only >= 0) ? save_only : 0;
         int s_end   = (save_only >= 0) ? save_only + 1 : NUM_SCREENS;
+        TankPalette palettes[NUM_SCREENS];
+        bool palette_changed[NUM_SCREENS] = {};
+        for (int s = s_start; s < s_end; ++s) {
+            const String suffix(s);
+            const String type_key = "displaytype_" + suffix;
+            const int type = config_server.hasArg(type_key) ? config_server.arg(type_key).toInt()
+                                                           : screen_configs[s].display_type;
+            if (type != DISPLAY_TYPE_TANKS || !config_server.hasArg("tank_src_" + suffix + "_0")) continue;
+            palettes[s] = tank_palette_get(s);
+            for (int i = 0; i < TANK_COLOR_COUNT; ++i) {
+                const String key = "tank_color_" + suffix + "_" + String(i);
+                if (!config_server.hasArg(key)) continue;
+                uint32_t rgb;
+                if (!tank_parse_color(config_server.arg(key).c_str(), rgb)) {
+                    config_server.send(400, "text/plain", "Tank colors must use #RRGGBB.");
+                    return;
+                }
+                if (palettes[s].rgb[i] != rgb) palette_changed[s] = true;
+                palettes[s].rgb[i] = rgb;
+            }
+        }
+        for (int s = s_start; s < s_end; ++s) {
+            if (palette_changed[s] && !tank_palette_set(s, palettes[s])) {
+                config_server.send(500, "text/plain", "Could not save tank colors.");
+                return;
+            }
+        }
         for (int s = s_start; s < s_end; ++s) {
             for (int g = 0; g < 2; ++g) {
                 int idx = s * 2 + g;

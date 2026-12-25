@@ -11,6 +11,7 @@
 
 #include <Arduino.h>
 #include <stdint.h>
+#include "tank_palette.h"
 
 #define TANK_STALE_MS      30000UL                // no update for this long shows "--"
 #define TANK_HIST_LEN      288                    // 24 h of samples
@@ -65,5 +66,7 @@ void        tank_names_set(int screen, const String names[6]);
 // Full / empty level per tank in % (0 = default for the fluid), kept in NVS.
 uint8_t     tank_alarm_get(int screen, int slot);
 void        tank_alarms_set(int screen, const uint8_t levels[6]);
+TankPalette tank_palette_get(int screen);
+bool        tank_palette_set(int screen, const TankPalette& palette);
 // Name to show: the user's name, or e.g. "BLACK 2"
 String      tank_display_name(int screen, int slot, const char* path);
