@@ -45,6 +45,8 @@ enum class ActionKind : uint8_t {
     DeviceAction
 };
 
+enum DeviceAction { CALIBRATE_LEVEL, CLEAR_LEVEL, RESET_TANK_READINGS };
+
 enum class PageKind : uint8_t {
     Calibration,
     Zones,
@@ -601,12 +603,13 @@ static std::vector<FieldAction> build_setup_fields() {
             add_bit_toggle("Hide stationary vessels", offsetof(ScreenConfig, graph_chart_type), 6, fields);
             break;
         case DISPLAY_TYPE_ATTITUDE:
-            add_device_action("Set current level reference", 0, fields);
-            add_device_action("Clear level reference", 1, fields);
+            add_device_action("Set current level reference", CALIBRATE_LEVEL, fields);
+            add_device_action("Clear level reference", CLEAR_LEVEL, fields);
             break;
         case DISPLAY_TYPE_ANCHOR:
             break;
         case DISPLAY_TYPE_TANKS:
+            add_device_action("Reset tank readings", RESET_TANK_READINGS, fields);
             for (int i = 0; i < TANK_SLOTS; ++i) {
                 ScreenConfig *c = &s_draft.config;
                 if (!tank_parse_path(tank_slot_path(c, i), NULL, NULL)) continue;
@@ -673,7 +676,7 @@ static void configure_picker_options(FieldAction &action) {
             uint8_t types[TANK_MAX_SEEN], insts[TANK_MAX_SEEN];
             const int seen = tank_data_seen(types, insts, TANK_MAX_SEEN);
             for (int k = 0; k < seen; ++k)
-                add_text_choice(action, String(tank_type_name(types[k])) + " " + String(insts[k] + 1) + " (seen)",
+                add_text_choice(action, String(tank_type_name(types[k])) + " " + String(insts[k] + 1) + " (known)",
                                 tank_make_path(types[k], insts[k]));
             static const uint8_t kTypes[] = {TANK_BLACK, TANK_GRAY, TANK_WATER, TANK_FUEL,
                                              TANK_GASOLINE, TANK_OIL, TANK_LIVEWELL};
@@ -1268,9 +1271,10 @@ static void show_device_action_confirmation(int action) {
     create_modal();
 
     lv_obj_t *message = lv_label_create(s_modal);
-    lv_label_set_text(message, action == 0
-        ? "This changes the device-wide attitude level reference."
-        : "This clears the device-wide attitude level reference.");
+    lv_label_set_text(message, action == RESET_TANK_READINGS
+        ? "Clear saved readings and chart history for all tanks? Tank settings are kept."
+        : action == CALIBRATE_LEVEL ? "This changes the device-wide attitude level reference."
+                                    : "This clears the device-wide attitude level reference.");
     lv_obj_set_width(message, 430);
     lv_obj_set_style_text_color(message, color(0xFFFFFF), 0);
     lv_obj_set_style_text_font(message, &inter_24, 0);
@@ -1284,14 +1288,25 @@ static void show_device_action_confirmation(int action) {
     lv_obj_t *confirm_label = lv_label_create(confirm);
     lv_label_set_text(confirm_label, "Confirm");
     lv_obj_center(confirm_label);
-    lv_obj_add_event_cb(confirm, [](lv_event_t *event) {
-        int selected_action = static_cast<int>(reinterpret_cast<intptr_t>(
-            lv_event_get_user_data(event)));
-        if (selected_action == 0) attitude_calibrate_level();
-        else attitude_clear_calibration();
-        close_modal();
-        render();
-    }, LV_EVENT_CLICKED, reinterpret_cast<void *>(static_cast<intptr_t>(action)));
+    if (action == RESET_TANK_READINGS) {
+        lv_obj_add_event_cb(confirm, [](lv_event_t *event) {
+            if (!tank_data_reset()) {
+                lv_label_set_text(static_cast<lv_obj_t *>(lv_event_get_user_data(event)),
+                                  "Could not clear tank readings. Confirm to retry or cancel.");
+                return;
+            }
+            close_modal();
+            render();
+        }, LV_EVENT_CLICKED, message);
+    } else {
+        lv_obj_add_event_cb(confirm, [](lv_event_t *event) {
+            auto selected_action = reinterpret_cast<intptr_t>(lv_event_get_user_data(event));
+            if (selected_action == CALIBRATE_LEVEL) attitude_calibrate_level();
+            else attitude_clear_calibration();
+            close_modal();
+            render();
+        }, LV_EVENT_CLICKED, reinterpret_cast<void *>(static_cast<intptr_t>(action)));
+    }
 
     lv_obj_t *cancel = lv_btn_create(s_modal);
     lv_obj_set_size(cancel, 210, 64);

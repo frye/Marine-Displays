@@ -2040,6 +2040,13 @@ void handle_gauges_screen() {
             "Only the tanks chosen here are shown (up to 6). Tap a tank on the display to see its last 24 hours. "
             "Water is shown first, then fuel, then waste. Waste tanks warn as they fill up, fuel and water as they run low. "
             "Capacity is only needed if the tank doesn't send its own.</p>";
+    html += "<p><button type='button' onclick=\""
+            "if(!confirm('Clear saved readings and chart history for all tanks? Tank settings are kept.'))return;"
+            "const button=this;button.disabled=true;"
+            "fetch('/tank-readings-clear',{method:'POST'}).then(async function(r){"
+            "const message=await r.text();if(!r.ok)throw new Error(message);alert(message);"
+            "}).catch(function(e){alert('Could not confirm tank reset: '+e.message);})"
+            ".finally(function(){button.disabled=false;});\">Reset all tank readings</button></p>";
     html += "<div style='margin-bottom:8px;'><label>Background Color: <input name='tank_bg_color_" + String(s) + "' type='color' value='" + String(screen_configs[s].number_bg_color[0] ? screen_configs[s].number_bg_color : "#000000") + "'></label></div>";
     const TankPalette palette = tank_palette_get(s);
     for (int i = 0; i < TANK_COLOR_COUNT; ++i) {
@@ -2051,8 +2058,8 @@ void handle_gauges_screen() {
     uint8_t seen_t[TANK_MAX_SEEN], seen_i[TANK_MAX_SEEN];
     const int seen_n = tank_data_seen(seen_t, seen_i, TANK_MAX_SEEN);
     html += "<p style='font-size:0.9em;margin:0 0 8px'>";
-    if (seen_n == 0) html += "No tanks heard on the network since the display started. You can still choose a fluid type and instance below.";
-    else html += "Tanks heard on the network are listed first.";
+    if (seen_n == 0) html += "No tank data saved or heard. You can still choose a fluid type and instance below.";
+    else html += "Tanks heard on the network or restored from storage are listed first.";
     html += "</p>";
     html += "<table style='border-collapse:collapse;font-size:0.9em'><tr><th>#</th><th>Tank</th><th>Name</th><th>Warn when</th><th>Warning %</th><th>Full / empty %</th><th>Capacity (L)</th></tr>";
     for (int i = 0; i < TANK_SLOTS; i++) {
@@ -2068,11 +2075,12 @@ void handle_gauges_screen() {
             html += ">" + String(tank_type_name(ty)) + " " + String(in + 1) + " (instance " + String(in) + ")" + extra + "</option>";
         };
         if (seen_n) {
-            html += "<optgroup label='On the network'>";
+            html += "<optgroup label='Known tanks'>";
             for (int k = 0; k < seen_n; k++) {
                 TankReading r;
                 tank_data_get(tank_make_path(seen_t[k], seen_i[k]).c_str(), &r);
                 String extra = isnan(r.level) ? String("") : " - " + String((int)lroundf(r.level * 100)) + "%";
+                if (!isnan(r.level) && r.age_ms > TANK_STALE_MS) extra += " (stale)";
                 opt(seen_t[k], seen_i[k], extra);
             }
             html += "</optgroup>";
@@ -3889,6 +3897,10 @@ void setup_network() {
     config_server.on("/n2k-seen-clear", HTTP_POST, []() {
         n2k_seen_clear();
         config_server.send(200, "application/json", "{\"ok\":true}");
+    });
+    config_server.on("/tank-readings-clear", HTTP_POST, []() {
+        if (tank_data_reset()) config_server.send(200, "text/plain", "Tank readings and history cleared.");
+        else config_server.send(500, "text/plain", "Could not clear saved tank readings.");
     });
     config_server.on("/n2k-sources", HTTP_GET, []() {
         config_server.send(200, "application/json", n2k_sources_json());
