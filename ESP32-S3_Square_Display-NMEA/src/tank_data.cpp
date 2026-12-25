@@ -5,13 +5,16 @@
 #include "signalk_config.h"   // NUM_SCREENS
 #include "screen_config_c_api.h"
 #include <Preferences.h>
+#include <freertos/semphr.h>
 #include <math.h>
+#include <nvs.h>
 
 typedef struct {
     bool     used;
     uint8_t  type, inst;
     float    level, capacity_m3;
-    uint32_t rx_ms;            // millis() of the last level, 0 = none recently
+    uint32_t rx_ms;
+    bool     has_rx_time;
     uint16_t head, count;      // history ring
     uint8_t  hist[TANK_HIST_LEN];
 } TankEntry;
@@ -20,6 +23,24 @@ static TankEntry* g_tanks = psram_array<TankEntry>(TANK_MAX_SEEN);
 // The N2K task writes while the loop task reads; held only around RAM copies.
 static portMUX_TYPE g_tank_mux = portMUX_INITIALIZER_UNLOCKED;
 static uint32_t g_next_sample_ms = 0;
+static uint32_t g_reset_id = 0;
+static bool g_dirty = false;
+
+struct SavedTank {
+    uint8_t present, type, inst, reserved;
+    float level, capacity_m3;  // 0 capacity means unknown
+};
+static_assert(sizeof(SavedTank) == 12, "Tank snapshot layout changed");
+using TankSnapshot = SavedTank[TANK_MAX_SEEN];
+static TankSnapshot g_saved;
+static constexpr char READING_NS[] = "tank_readings";
+static constexpr char READING_KEY[] = "snapshot_v1";
+static constexpr uint32_t SAVE_INTERVAL_MS = 60000;
+// Serializes flash operations and reset with checkpointing, not with NMEA reception.
+static StaticSemaphore_t g_storage_mutex_buf;
+static SemaphoreHandle_t g_storage_mutex = nullptr;
+static bool g_save_attempted = false;
+static uint32_t g_last_save_ms = 0;
 
 static const char* const TYPE_NAMES[TANK_TYPE_COUNT] = {
     "Fuel", "Fresh water", "Gray water", "Live well", "Oil", "Black water", "Gasoline"
@@ -61,41 +82,177 @@ static uint32_t age_since(uint32_t now, uint32_t rx) {
     return now - rx;
 }
 
+static int rounded_level(float level) {
+    return lroundf(constrain(level, 0.0f, 1.0f) * 100.0f);
+}
+
+void tank_data_load() {
+    g_storage_mutex = xSemaphoreCreateMutexStatic(&g_storage_mutex_buf);
+    if (!g_tanks || !g_storage_mutex) {
+        Serial.println("[TANKS] Reading storage initialization failed");
+        return;
+    }
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(READING_NS, NVS_READONLY, &handle);
+    if (err == ESP_ERR_NVS_NOT_FOUND) return;
+    TankSnapshot snapshot{};
+    if (err == ESP_OK) {
+        size_t size = sizeof(snapshot);
+        err = nvs_get_blob(handle, READING_KEY, snapshot, &size);
+        nvs_close(handle);
+        if (err == ESP_ERR_NVS_NOT_FOUND) return;
+        if (err == ESP_OK && size != sizeof(snapshot)) err = ESP_ERR_INVALID_SIZE;
+    }
+    if (err != ESP_OK) {
+        Serial.printf("[TANKS] Readings load failed: %s\n", esp_err_to_name(err));
+        return;
+    }
+    for (const SavedTank& r : snapshot) {
+        if (r.present > 1 || (r.present && (r.type >= TANK_TYPE_COUNT || r.inst > 252
+                || !isfinite(r.level) || r.level < 0 || r.level > 1
+                || !isfinite(r.capacity_m3) || r.capacity_m3 < 0))) {
+            Serial.println("[TANKS] Invalid saved readings");
+            return;
+        }
+    }
+    for (int i = 0; i < TANK_MAX_SEEN; i++) {
+        const SavedTank& r = snapshot[i];
+        if (!r.present) continue;
+        TankEntry& e = g_tanks[i];
+        e.used = true;
+        e.type = r.type;
+        e.inst = r.inst;
+        e.level = r.level;
+        e.capacity_m3 = r.capacity_m3 > 0 ? r.capacity_m3 : NAN;
+    }
+    memcpy(g_saved, snapshot, sizeof(g_saved));
+}
+
+static void save_readings(uint32_t now) {
+    if (!g_storage_mutex || xSemaphoreTake(g_storage_mutex, 0) != pdTRUE) return;
+    if (g_save_attempted && age_since(now, g_last_save_ms) < SAVE_INTERVAL_MS) {
+        xSemaphoreGive(g_storage_mutex);
+        return;
+    }
+
+    TankSnapshot snapshot{};
+    portENTER_CRITICAL(&g_tank_mux);
+    const bool dirty = g_dirty;
+    if (dirty) {
+        g_dirty = false;
+        for (int i = 0; i < TANK_MAX_SEEN; i++) {
+            const TankEntry& e = g_tanks[i];
+            if (e.used && isfinite(e.level))
+                snapshot[i] = {1, e.type, e.inst, 0, e.level,
+                               isfinite(e.capacity_m3) ? e.capacity_m3 : 0.0f};
+        }
+    }
+    portEXIT_CRITICAL(&g_tank_mux);
+
+    bool changed = false;
+    if (dirty) {
+        for (int i = 0; i < TANK_MAX_SEEN && !changed; i++) {
+            const SavedTank& a = snapshot[i];
+            const SavedTank& b = g_saved[i];
+            changed = a.present != b.present || (a.present &&
+                (a.type != b.type || a.inst != b.inst || a.capacity_m3 != b.capacity_m3
+                 || rounded_level(a.level) != rounded_level(b.level)));
+        }
+    }
+    if (changed) {
+        g_save_attempted = true;
+        g_last_save_ms = now;
+        nvs_handle_t handle;
+        esp_err_t err = nvs_open(READING_NS, NVS_READWRITE, &handle);
+        if (err == ESP_OK) {
+            err = nvs_set_blob(handle, READING_KEY, snapshot, sizeof(snapshot));
+            if (err == ESP_OK) err = nvs_commit(handle);
+            nvs_close(handle);
+        }
+        if (err == ESP_OK) {
+            memcpy(g_saved, snapshot, sizeof(g_saved));
+        } else {
+            portENTER_CRITICAL(&g_tank_mux);
+            g_dirty = true;
+            portEXIT_CRITICAL(&g_tank_mux);
+            Serial.printf("[TANKS] Readings save failed: %s\n", esp_err_to_name(err));
+        }
+    }
+    xSemaphoreGive(g_storage_mutex);
+}
+
+bool tank_data_reset() {
+    if (!g_tanks || !g_storage_mutex) {
+        Serial.println("[TANKS] Reading storage unavailable");
+        return false;
+    }
+    xSemaphoreTake(g_storage_mutex, portMAX_DELAY);
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(READING_NS, NVS_READWRITE, &handle);
+    if (err == ESP_OK) {
+        err = nvs_erase_key(handle, READING_KEY);
+        if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
+        else if (err == ESP_OK) err = nvs_commit(handle);
+        nvs_close(handle);
+    }
+    if (err == ESP_OK) {
+        portENTER_CRITICAL(&g_tank_mux);
+        memset(g_tanks, 0, sizeof(TankEntry) * TANK_MAX_SEEN);
+        g_dirty = false;
+        ++g_reset_id;
+        portEXIT_CRITICAL(&g_tank_mux);
+        memset(g_saved, 0, sizeof(g_saved));
+        g_save_attempted = false;
+    } else {
+        Serial.printf("[TANKS] Readings reset failed: %s\n", esp_err_to_name(err));
+    }
+    xSemaphoreGive(g_storage_mutex);
+    return err == ESP_OK;
+}
+
 static void push_sample(TankEntry& e, uint32_t now) {
     uint8_t v = TANK_HIST_NONE;
-    if (e.rx_ms && age_since(now, e.rx_ms) <= TANK_STALE_MS && !isnan(e.level))
-        v = (uint8_t)lroundf(constrain(e.level, 0.0f, 1.0f) * 100.0f);
+    if (e.has_rx_time && age_since(now, e.rx_ms) <= TANK_STALE_MS)
+        v = rounded_level(e.level);
     e.hist[e.head] = v;
     e.head = (e.head + 1) % TANK_HIST_LEN;
     if (e.count < TANK_HIST_LEN) e.count++;
 }
 
 void tank_data_note(uint8_t type, uint8_t inst, float level, float capacity_m3) {
-    if (!g_tanks || type >= TANK_TYPE_COUNT) return;
+    if (!g_tanks || type >= TANK_TYPE_COUNT || inst > 252) return;
+    const bool valid_level = isfinite(level) && level >= 0.0f && level <= 1.0f;
+    const bool valid_capacity = isfinite(capacity_m3) && capacity_m3 > 0;
+    if (!valid_level && !valid_capacity) return;
     portENTER_CRITICAL(&g_tank_mux);
     const uint32_t now = millis();
     TankEntry* e = find_entry(type, inst);
-    bool is_new = false;
     if (!e) {
         for (int i = 0; i < TANK_MAX_SEEN && !e; i++)
             if (!g_tanks[i].used) e = &g_tanks[i];
-        // Table full: reuse a tank that has gone quiet (its rx_ms is cleared once stale)
-        for (int i = 0; i < TANK_MAX_SEEN && !e; i++)
-            if (g_tanks[i].rx_ms == 0) e = &g_tanks[i];
+        // A capacity-only frame must not evict another tank's last level.
+        for (int i = 0; i < TANK_MAX_SEEN && !e && valid_level; i++)
+            if (!g_tanks[i].has_rx_time) e = &g_tanks[i];
         if (e) {
             memset(e, 0, sizeof(*e));
             e->used = true;
             e->type = type;
             e->inst = inst;
             e->level = e->capacity_m3 = NAN;
-            is_new = true;
         }
     }
     if (e) {
-        if (!isnan(level)) { e->level = level; e->rx_ms = now ? now : 1; }
-        if (!isnan(capacity_m3) && capacity_m3 > 0) e->capacity_m3 = capacity_m3;
-        // First sample straight away, so the chart doesn't start empty
-        if (is_new && !isnan(level)) push_sample(*e, now);
+        if (valid_level) {
+            if (isnan(e->level) || rounded_level(e->level) != rounded_level(level)) g_dirty = true;
+            e->level = level;
+            e->rx_ms = now;
+            e->has_rx_time = true;
+            if (!e->count) push_sample(*e, now);
+        }
+        if (valid_capacity && e->capacity_m3 != capacity_m3) {
+            e->capacity_m3 = capacity_m3;
+            if (isfinite(e->level)) g_dirty = true;
+        }
     }
     portEXIT_CRITICAL(&g_tank_mux);
 }
@@ -103,13 +260,14 @@ void tank_data_note(uint8_t type, uint8_t inst, float level, float capacity_m3) 
 bool tank_data_get(const char* path, TankReading* out) {
     uint8_t type, inst;
     if (!tank_parse_path(path, &type, &inst)) return false;
-    TankReading r = { type, inst, NAN, NAN, UINT32_MAX };
+    TankReading r = { type, inst, NAN, NAN, UINT32_MAX, 0 };
     portENTER_CRITICAL(&g_tank_mux);
     const uint32_t now = millis();
+    r.reset_id = g_reset_id;
     if (TankEntry* e = find_entry(type, inst)) {
         r.level = e->level;
         r.capacity_m3 = e->capacity_m3;
-        if (e->rx_ms) r.age_ms = age_since(now, e->rx_ms);
+        if (e->has_rx_time) r.age_ms = age_since(now, e->rx_ms);
     }
     portEXIT_CRITICAL(&g_tank_mux);
     if (out) *out = r;
@@ -132,7 +290,12 @@ int tank_data_history(const char* path, uint8_t* out, int max) {
 
 void tank_data_service() {
     if (!g_tanks) return;
+    static uint32_t last_check_ms = 0;
     uint32_t now = millis();
+    if (now - last_check_ms >= 250) {
+        last_check_ms = now;
+        save_readings(now);
+    }
     if (g_next_sample_ms == 0) g_next_sample_ms = now + TANK_HIST_STEP_MS;
     if ((int32_t)(now - g_next_sample_ms) < 0) return;
     g_next_sample_ms += TANK_HIST_STEP_MS;
@@ -143,7 +306,8 @@ void tank_data_service() {
         if (!g_tanks[i].used) continue;
         push_sample(g_tanks[i], now);
         // Forget the time of a stale level, so it stays stale once millis() wraps
-        if (g_tanks[i].rx_ms && age_since(now, g_tanks[i].rx_ms) > TANK_STALE_MS) g_tanks[i].rx_ms = 0;
+        if (g_tanks[i].has_rx_time && age_since(now, g_tanks[i].rx_ms) > TANK_STALE_MS)
+            g_tanks[i].has_rx_time = false;
     }
     portEXIT_CRITICAL(&g_tank_mux);
 }

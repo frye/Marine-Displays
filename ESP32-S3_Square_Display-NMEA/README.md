@@ -37,9 +37,9 @@ glitches the picture. The web settings show the same selection.
 ### Tanks screen
 
 Choose "Tanks" as the display type and pick up to six tanks in the web settings.
-Each tank is a fluid type and an instance number from PGN 127505; tanks heard
-on the network are listed first with their current level. Only the tanks you
-pick are shown, and the columns get narrower as you add more.
+Each tank is a fluid type and an instance number from PGN 127505. Tanks heard
+on the network or remembered from storage are listed first. Only the tanks
+you pick are shown, and the columns get narrower as you add more.
 
 - Columns are grouped by fluid: water (and live well), then fuel (diesel,
   gasoline and oil), then gray and black water. The default colors are blue,
@@ -59,9 +59,17 @@ pick are shown, and the columns get narrower as you add more.
   "Warn when" Auto follows the fluid type; Full or Low overrides it.
 - Volume shows under each tank when the tank sends its capacity, or when you
   enter one in litres.
-- The level shows `--` until the first reading. If a previously received
-  reading goes stale after 30 seconds, the level returns to `--` and the
-  fill and icon turn grey.
+- After 30 seconds without a valid level, the last percentage and volume stay
+  visible with a grey fill and a warning icon. A banner flags stale or missing
+  data; tanks with no known reading show `--`. A valid level clears that tank's
+  warning, even if the value hasn't changed.
+- Saved readings survive a reboot and are marked stale until live data arrives.
+  The first reading is saved promptly; changes to the displayed percentage or
+  reported capacity are saved at most once per minute. Unchanged readings
+  aren't written again, and a sudden power cut can lose an unsaved change.
+- **Reset tank readings** on the display or **Reset all tank readings** in web
+  settings clears saved readings and chart history across all screens. Tank settings stay
+  intact, and sensors that are still sending data can fill the display again.
 - Tap a tank for the detail view: the tank with its volume and a chart of the
   last 24 hours (one sample every 5 minutes, kept in memory until the display
   restarts). Tap again, or wait a minute, to go back.

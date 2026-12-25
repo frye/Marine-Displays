@@ -13,7 +13,7 @@
 #include <stdint.h>
 #include "tank_palette.h"
 
-#define TANK_STALE_MS      30000UL                // no update for this long shows "--"
+#define TANK_STALE_MS      30000UL                // mark the last reading stale after this
 #define TANK_HIST_LEN      288                    // 24 h of samples
 #define TANK_HIST_STEP_MS  (5UL * 60UL * 1000UL)  // one sample every 5 minutes
 #define TANK_HIST_NONE     255                    // no data in that sample
@@ -33,8 +33,12 @@ typedef struct {
     uint8_t  type, inst;
     float    level;        // 0-1, NAN if none
     float    capacity_m3;  // NAN if the tank doesn't send it
-    uint32_t age_ms;       // since the last update, UINT32_MAX if never
+    uint32_t age_ms;       // age of live data, UINT32_MAX if no live timestamp
+    uint32_t reset_id;     // changes when the device-wide readings/history are reset
 } TankReading;
+
+// Restore the last saved readings as stale before starting NMEA input.
+void tank_data_load();
 
 // From the NMEA 2000 task. level 0-1 and capacity in m3, NAN if not sent.
 void tank_data_note(uint8_t type, uint8_t inst, float level, float capacity_m3);
@@ -50,10 +54,13 @@ bool tank_data_get(const char* path, TankReading* out);
 // Returns the number of samples written (0 if the tank hasn't been seen).
 int tank_data_history(const char* path, uint8_t* out, int max);
 
-// Takes the history samples; call from loop().
+// Checkpoints changed readings and takes history samples; call from loop().
 void tank_data_service();
 
-// Tanks seen on the bus since start-up. Returns how many were written.
+// Clear saved and in-memory readings/history without removing tank settings.
+bool tank_data_reset();
+
+// Tanks heard on the bus or restored from storage. Returns how many were written.
 int tank_data_seen(uint8_t* types, uint8_t* insts, int max);
 
 const char* tank_type_name(uint8_t type);    // "Black water"

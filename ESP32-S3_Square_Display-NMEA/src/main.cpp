@@ -1283,6 +1283,7 @@ void setup() {
     // Load persisted preferences BEFORE initializing the UI so dynamic image paths
     // are available during screen construction.
     load_preferences();
+    tank_data_load();
 
     // LVGL
     Lvgl_Init();
@@ -1378,7 +1379,7 @@ void loop() {
     if (firmware_upgrade_in_progress()) { delay(10); return; }
     poll_wifi_scan();   // collect background WiFi scan results without blocking
     n2k_seen_service(); // persist newly seen fields once they settle
-    tank_data_service(); // 5-minute tank history samples
+    tank_data_service(); // tank history and reading checkpoints
 
     // Internal RAM once a minute, so logs show how close to the limit it runs
     static unsigned long last_mem_log = 0;

@@ -3,8 +3,8 @@
 //   Main view:   one column per configured tank, as wide as fits (1-6). The %
 //                sits above; a fluid icon, the name and volume below. Dashed
 //                lines inside the tank mark the warning level (orange from there)
-//                and the full or empty level (red). No update for 30 s shows "--"
-//                and a grey fill.
+//                and the full or empty level (red). Stale values stay visible
+//                with a grey fill and a warning.
 //   Detail view: tap a column. Small tank with % and volume on the left, the
 //                last 24 hours on the right. Tap anywhere, or wait 60 s, to go back.
 
@@ -39,6 +39,7 @@
 
 // ─── Colours ────────────────────────────────────────────────────────────────
 #define COL_STALE      lv_color_hex(0x555555)
+#define COL_STALE_WARN lv_color_hex(0xFFD60A)
 #define COL_FRAME_BG   lv_color_hex(0x111111)
 #define COL_FRAME      lv_color_hex(0x444444)
 #define COL_TEXT_DIM   lv_color_hex(0xAAAAAA)
@@ -50,7 +51,7 @@ enum TankState : int8_t { ST_NONE = -1, ST_STALE, ST_OK, ST_WARN, ST_ALARM };
 typedef struct {
     int slot;
     int x, w;
-    lv_obj_t *frame, *fill, *line, *aline, *pct, *icon, *name, *vol, *badge, *hit;
+    lv_obj_t *frame, *fill, *line, *aline, *pct, *icon, *name, *vol, *badge, *hit, *warning;
     lv_point_t line_pts[2], aline_pts[2];
     int last_fill_px;        // -1 = not drawn yet
     int8_t last_state;
@@ -59,6 +60,8 @@ typedef struct {
 
 typedef struct {
     lv_obj_t* bg;
+    lv_obj_t* banner;
+    const char* banner_text;
     lv_obj_t* swipe;         // the screen's swipe overlay
     TankCol col[TANK_SLOTS];
     TankPalette palette;
@@ -74,12 +77,14 @@ typedef struct {
     uint32_t drag_end;       // last release of a touch that moved, see TAP_AFTER_DRAG_MS
     // Detail view
     lv_obj_t *det, *det_fill, *det_line, *det_aline, *det_cline, *det_caline, *det_pct, *det_vol, *det_chart;
+    lv_obj_t *det_banner, *det_warning;
+    const char* det_banner_text;
     lv_chart_series_t* det_ser;
     lv_point_t det_line_pts[2], det_aline_pts[2], det_cline_pts[2], det_caline_pts[2];
     int det_col;
     bool det_close;          // close on the next update (not inside the event)
     int det_open_col;        // open on the next update, -1 = none
-    uint32_t det_opened, det_chart_ms;
+    uint32_t det_opened, det_chart_ms, det_reset_id;
     int det_last_fill_px;
     int8_t det_last_state;
     lv_coord_t det_last_live_point;
@@ -138,6 +143,32 @@ static lv_obj_t* make_centered_label(lv_obj_t* parent, const lv_font_t* font, lv
     lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_pos(l, cx - w / 2, y);
     return l;
+}
+
+static void show_if(lv_obj_t* obj, bool visible) {
+    if (visible) lv_obj_clear_flag(obj, LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+}
+
+static lv_obj_t* make_warning(lv_obj_t* parent, int right, int y) {
+    lv_obj_t* box = make_box(parent, right - 28, y, 24, 23, COL_FRAME_BG, 5, 0, COL_FRAME);
+    lv_obj_center(make_label(box, LV_FONT_DEFAULT, COL_STALE_WARN, LV_SYMBOL_WARNING));
+    show_if(box, false);
+    return box;
+}
+
+static lv_obj_t* make_banner(lv_obj_t* parent, int y) {
+    lv_obj_t* box = make_box(parent, 70, y, 340, 20, lv_color_hex(0x332509), 4, 0, COL_FRAME);
+    lv_obj_center(make_label(box, &inter_16, COL_STALE_WARN, ""));
+    show_if(box, false);
+    return box;
+}
+
+static void update_banner(lv_obj_t* box, const char*& previous, const char* text) {
+    if (text == previous) return;
+    if (text) lv_label_set_text_static(lv_obj_get_child(box, 0), text);
+    show_if(box, text != nullptr);
+    previous = text;
 }
 
 static lv_obj_t* make_dashed_line(lv_obj_t* parent, lv_point_t* pts) {
@@ -251,14 +282,14 @@ static int level_y(int y, int h, float pct) {
 }
 
 static void pct_text(const SlotView& v, char* out, size_t n) {
-    if (v.stale) snprintf(out, n, "--");
+    if (isnan(v.r.level)) snprintf(out, n, "--");
     else snprintf(out, n, "%d%%", (int)lroundf(constrain(v.r.level, 0.0f, 1.0f) * 100.0f));
 }
 
 // "58 L", or "58 / 80 L" when with_total
 static void vol_text(const SlotView& v, bool with_total, char* out, size_t n) {
     out[0] = '\0';
-    if (v.stale || isnan(v.capacity_m3)) return;
+    if (isnan(v.r.level) || isnan(v.capacity_m3)) return;
     String unit;
     float now = convert_unit(constrain(v.r.level, 0.0f, 1.0f) * v.capacity_m3, String("m3"), unit);
     if (with_total) {
@@ -365,6 +396,8 @@ static void detail_close(int n) {
         s.tap_guard_until = millis() + TAP_GUARD_MS;
     }
     s.det = s.det_fill = s.det_line = s.det_aline = s.det_cline = s.det_caline = s.det_pct = s.det_vol = s.det_chart = NULL;
+    s.det_banner = s.det_warning = NULL;
+    s.det_banner_text = nullptr;
     s.det_ser = NULL;
     s.det_col = -1;
 }
@@ -407,16 +440,23 @@ static void detail_update(int n) {
         place_fill(s.det_fill, DET_TANK_X, DET_TANK_Y, DET_TANK_W, DET_TANK_H, px);
         lv_obj_set_style_bg_color(s.det_fill, col, 0);
         lv_chart_set_series_color(s.det_chart, s.det_ser, v.stale ? COL_TEXT_DIM : col);
+        show_if(s.det_warning, v.stale);
         s.det_last_fill_px = px;
         s.det_last_state = st;
     }
+    update_banner(s.det_banner, s.det_banner_text, !v.stale ? nullptr :
+                  isnan(v.r.level) ? "Tank data unavailable" : "Tank data stale");
     char b[24];
     pct_text(v, b, sizeof(b));
     set_text(s.det_pct, s.det_last_pct, sizeof(s.det_last_pct), b);
     vol_text(v, true, b, sizeof(b));
     set_text(s.det_vol, s.det_last_vol, sizeof(s.det_last_vol), b);
-    detail_chart_update_current(s, v);
-    if (millis() - s.det_chart_ms >= DETAIL_CHART_MS) detail_chart_refresh(n, v);
+    if (s.det_reset_id != v.r.reset_id || millis() - s.det_chart_ms >= DETAIL_CHART_MS) {
+        s.det_reset_id = v.r.reset_id;
+        detail_chart_refresh(n, v);
+    } else {
+        detail_chart_update_current(s, v);
+    }
 }
 
 static void detail_open(int n, int ci) {
@@ -439,6 +479,7 @@ static void detail_open(int n, int ci) {
     lv_obj_set_width(name, 280);
     lv_obj_set_style_text_align(name, LV_TEXT_ALIGN_RIGHT, 0);
     lv_obj_set_pos(name, 480 - 16 - 280, 14);
+    s.det_banner = make_banner(s.det, 51);
 
     make_box(s.det, DET_TANK_X, DET_TANK_Y, DET_TANK_W, DET_TANK_H, COL_FRAME_BG, 16, 3, lv_color_hex(0x555555));
     s.det_fill = make_box(s.det, DET_TANK_X, DET_TANK_Y, DET_TANK_W, 1, COL_STALE, 12, 0, COL_FRAME);
@@ -485,6 +526,7 @@ static void detail_open(int n, int ci) {
     s.det_caline = make_dashed_line(s.det, s.det_caline_pts);
     set_line_y(s.det_caline, s.det_caline_pts, DET_CHART_X, DET_CHART_X + DET_CHART_W, ay);
     lv_obj_set_style_line_color(s.det_caline, alarm_color, 0);
+    s.det_warning = make_warning(s.det, DET_TANK_X + DET_TANK_W, DET_TANK_Y + 4);
 
     lv_obj_t* l = make_label(s.det, &inter_16, COL_TEXT_DIM, "-24 h");
     lv_obj_set_pos(l, DET_CHART_X, DET_TANK_Y + DET_TANK_H + 8);
@@ -498,6 +540,8 @@ static void detail_open(int n, int ci) {
     s.det_last_fill_px = -1;
     s.det_last_state = ST_NONE;
     s.det_live_point_set = false;
+    s.det_reset_id = v.r.reset_id;
+    s.det_chart_ms = millis();
     s.det_last_pct[0] = s.det_last_vol[0] = '\x01';   // force the first text update
     s.det_opened = millis();
     detail_update(n);
@@ -538,7 +582,7 @@ void tank_display_create(int n) {
     const int x0 = (480 - (nc * w + gap * (nc - 1))) / 2;
     const lv_font_t* pct_font  = nc <= 3 ? &inter_48 : &inter_24;
     const lv_font_t* name_font = nc <= 2 ? &inter_24 : &inter_16;
-    const int pct_y = nc <= 3 ? COL_Y - 66 : COL_Y - 36;
+    const int pct_y = nc <= 3 ? COL_Y - 59 : COL_Y - 36;
     for (int i = 0; i < nc; i++) {
         TankCol& c = s.col[i];
         c.slot = slots[i];
@@ -571,6 +615,7 @@ void tank_display_create(int n) {
         lv_obj_t* bl = make_label(c.badge, nc > 4 ? &inter_16 : &inter_24, lv_color_white(), "FULL");
         lv_obj_center(bl);
         lv_obj_add_flag(c.badge, LV_OBJ_FLAG_HIDDEN);
+        c.warning = make_warning(s.bg, c.x + w, COL_Y + 4);
         // Tap target: the whole column strip
         c.hit = lv_obj_create(s.bg);
         lv_obj_remove_style_all(c.hit);
@@ -581,6 +626,7 @@ void tank_display_create(int n) {
         c.last_state = ST_NONE;
         c.last_pct[0] = c.last_vol[0] = '\x01';
     }
+    s.banner = make_banner(s.bg, 1);
 
     // The screen's swipe overlay: a full-screen clickable plain object made by
     // ui_ScreenN.c. Our touch objects forward to it so swipes still work.
@@ -626,9 +672,14 @@ void tank_display_update(int n) {
 
     if (s.det) { detail_update(n); return; }
 
+    int affected = 0, unavailable = 0;
     for (int i = 0; i < s.ncol; i++) {
         TankCol& c = s.col[i];
         SlotView v = read_slot(n, c.slot);
+        if (v.stale) {
+            ++affected;
+            if (isnan(v.r.level)) ++unavailable;
+        }
         int8_t st = slot_state(v);
         int px = fill_px(v, COL_H);
         if (px != c.last_fill_px || st != c.last_state) {
@@ -639,6 +690,7 @@ void tank_display_update(int n) {
             set_line_y(c.aline, c.aline_pts, c.x + 4, c.x + c.w - 4, level_y(COL_Y, COL_H, v.alarm_pct));
             const lv_color_t icon_color = isnan(v.r.level) ? state_color(s.palette, ST_OK, v.group) : col;
             lv_obj_set_style_img_recolor(c.icon, icon_color, 0);
+            show_if(c.warning, v.stale);
             bool badge = st == ST_WARN || st == ST_ALARM;
             if (badge) {
                 lv_label_set_text(lv_obj_get_child(c.badge, 0), badge_text(st, v.warn_high));
@@ -657,4 +709,12 @@ void tank_display_update(int n) {
             set_text(c.vol, c.last_vol, sizeof(c.last_vol), b);
         }
     }
+    const char* text = nullptr;
+    if (affected) {
+        const bool all = affected == s.ncol;
+        if (!unavailable) text = all ? "All tank data stale" : "Some tank data stale";
+        else if (unavailable == affected) text = all ? "All tank data unavailable" : "Some tank data unavailable";
+        else text = all ? "All tank data stale or unavailable" : "Some tank data stale or unavailable";
+    }
+    update_banner(s.banner, s.banner_text, text);
 }
