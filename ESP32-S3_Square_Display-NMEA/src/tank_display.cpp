@@ -38,11 +38,6 @@
 #define TAP_AFTER_DRAG_MS     150   // a touch this soon after a drag is still that drag
 
 // ─── Colours ────────────────────────────────────────────────────────────────
-#define COL_WATER      lv_color_hex(0x3B9EFF)
-#define COL_FUEL       lv_color_hex(0xFFD60A)
-#define COL_WASTE      lv_color_hex(0x30A46C)
-#define COL_WARN       lv_color_hex(0xF76B15)
-#define COL_ALARM      lv_color_hex(0xE5484D)
 #define COL_STALE      lv_color_hex(0x555555)
 #define COL_FRAME_BG   lv_color_hex(0x111111)
 #define COL_FRAME      lv_color_hex(0x444444)
@@ -66,6 +61,7 @@ typedef struct {
     lv_obj_t* bg;
     lv_obj_t* swipe;         // the screen's swipe overlay
     TankCol col[TANK_SLOTS];
+    TankPalette palette;
     int ncol;
     uint32_t last_update;
     lv_point_t press_pt;
@@ -164,17 +160,15 @@ static void set_text(lv_obj_t* l, char* last, size_t n, const char* txt) {
 
 // ─── Tank settings for a slot ───────────────────────────────────────────────
 // Columns are grouped water, fuel, waste, each with its own bar colour.
-enum TankGroup : uint8_t { GRP_WATER, GRP_FUEL, GRP_WASTE };
-
-static TankGroup tank_group(uint8_t type) {
+static TankColor tank_group(uint8_t type) {
     switch (type) {
-        case TANK_FUEL: case TANK_GASOLINE: case TANK_OIL: return GRP_FUEL;
-        case TANK_GRAY: case TANK_BLACK:                  return GRP_WASTE;
-        default:                                          return GRP_WATER;   // water, live well
+        case TANK_FUEL: case TANK_GASOLINE: case TANK_OIL: return TANK_COLOR_FUEL;
+        case TANK_GRAY: case TANK_BLACK:                  return TANK_COLOR_WASTE;
+        default:                                        return TANK_COLOR_WATER; // water, live well
     }
 }
 
-static TankGroup slot_group(ScreenConfig* cfg, int slot) {
+static TankColor slot_group(ScreenConfig* cfg, int slot) {
     uint8_t type = TANK_WATER;
     tank_parse_path(tank_slot_path(cfg, slot), &type, NULL);
     return tank_group(type);
@@ -182,9 +176,9 @@ static TankGroup slot_group(ScreenConfig* cfg, int slot) {
 
 typedef struct {
     bool warn_high;      // waste: warn when filling up; supply: warn when running low
-    float warn_pct;      // orange from here
-    float alarm_pct;     // red from here: full, or empty
-    TankGroup group;
+    float warn_pct;
+    float alarm_pct;     // full or empty
+    TankColor group;
     float capacity_m3;   // NAN = unknown
     TankReading r;
     bool stale;
@@ -227,17 +221,13 @@ static int8_t slot_state(const SlotView& v) {
     return p <= v.warn_pct ? ST_WARN : ST_OK;
 }
 
-static lv_color_t state_color(int8_t st, TankGroup group) {
+static lv_color_t state_color(const TankPalette& palette, int8_t st, TankColor group) {
     switch (st) {
-        case ST_ALARM: return COL_ALARM;
-        case ST_WARN:  return COL_WARN;
-        case ST_OK:    return group == GRP_FUEL ? COL_FUEL : group == GRP_WASTE ? COL_WASTE : COL_WATER;
+        case ST_ALARM: return lv_color_hex(palette.rgb[TANK_COLOR_ALARM]);
+        case ST_WARN:  return lv_color_hex(palette.rgb[TANK_COLOR_WARN]);
+        case ST_OK:    return lv_color_hex(palette.rgb[group]);
         default:       return COL_STALE;
     }
-}
-
-static lv_color_t group_color(TankGroup group) {
-    return state_color(ST_OK, group);
 }
 
 static const lv_img_dsc_t* tank_icon(uint8_t type) {
@@ -411,7 +401,7 @@ static void detail_update(int n) {
     if (!s.det || s.det_col < 0) return;
     SlotView v = read_slot(n, s.col[s.det_col].slot);
     int8_t st = slot_state(v);
-    lv_color_t col = state_color(st, v.group);
+    lv_color_t col = state_color(s.palette, st, v.group);
     int px = fill_px(v, DET_TANK_H);
     if (px != s.det_last_fill_px || st != s.det_last_state) {
         place_fill(s.det_fill, DET_TANK_X, DET_TANK_Y, DET_TANK_W, DET_TANK_H, px);
@@ -483,16 +473,18 @@ static void detail_open(int n, int ci) {
     const int ay = level_y(DET_TANK_Y, DET_TANK_H, v.alarm_pct);
     s.det_line = make_dashed_line(s.det, s.det_line_pts);
     set_line_y(s.det_line, s.det_line_pts, DET_TANK_X + 4, DET_TANK_X + DET_TANK_W - 4, wy);
-    lv_obj_set_style_line_color(s.det_line, COL_WARN, 0);
+    const lv_color_t warn_color = lv_color_hex(s.palette.rgb[TANK_COLOR_WARN]);
+    const lv_color_t alarm_color = lv_color_hex(s.palette.rgb[TANK_COLOR_ALARM]);
+    lv_obj_set_style_line_color(s.det_line, warn_color, 0);
     s.det_aline = make_dashed_line(s.det, s.det_aline_pts);
     set_line_y(s.det_aline, s.det_aline_pts, DET_TANK_X + 4, DET_TANK_X + DET_TANK_W - 4, ay);
-    lv_obj_set_style_line_color(s.det_aline, COL_ALARM, 0);
+    lv_obj_set_style_line_color(s.det_aline, alarm_color, 0);
     s.det_cline = make_dashed_line(s.det, s.det_cline_pts);
     set_line_y(s.det_cline, s.det_cline_pts, DET_CHART_X, DET_CHART_X + DET_CHART_W, wy);
-    lv_obj_set_style_line_color(s.det_cline, COL_WARN, 0);
+    lv_obj_set_style_line_color(s.det_cline, warn_color, 0);
     s.det_caline = make_dashed_line(s.det, s.det_caline_pts);
     set_line_y(s.det_caline, s.det_caline_pts, DET_CHART_X, DET_CHART_X + DET_CHART_W, ay);
-    lv_obj_set_style_line_color(s.det_caline, COL_ALARM, 0);
+    lv_obj_set_style_line_color(s.det_caline, alarm_color, 0);
 
     lv_obj_t* l = make_label(s.det, &inter_16, COL_TEXT_DIM, "-24 h");
     lv_obj_set_pos(l, DET_CHART_X, DET_TANK_Y + DET_TANK_H + 8);
@@ -524,11 +516,12 @@ void tank_display_create(int n) {
     s.det_col = -1;
     s.det_open_col = -1;
 
+    s.palette = tank_palette_get(n);
     s.bg = make_box(scr, 0, 0, 480, 480, parse_color(cfg->number_bg_color, lv_color_black()), 0, 0, COL_FRAME);
 
     int slots[TANK_SLOTS];
     s.ncol = 0;
-    for (int g = GRP_WATER; g <= GRP_WASTE; g++)
+    for (int g = TANK_COLOR_WATER; g <= TANK_COLOR_WASTE; g++)
         for (int i = 0; i < TANK_SLOTS; i++)
             if (tank_parse_path(tank_slot_path(cfg, i), NULL, NULL) && slot_group(cfg, i) == g)
                 slots[s.ncol++] = i;
@@ -556,16 +549,14 @@ void tank_display_create(int n) {
         c.fill  = make_box(s.bg, c.x, COL_Y, w, 1, COL_STALE, 9, 0, COL_FRAME);
         c.line  = make_dashed_line(s.bg, c.line_pts);
         c.aline = make_dashed_line(s.bg, c.aline_pts);
-        lv_obj_set_style_line_color(c.aline, COL_ALARM, 0);
+        lv_obj_set_style_line_color(c.aline, lv_color_hex(s.palette.rgb[TANK_COLOR_ALARM]), 0);
         c.pct   = make_centered_label(s.bg, pct_font, lv_color_white(), c.x + w / 2, pct_y, w + gap, "--");
-        // Fluid icon between the tank and its name, in the tank's colour
         uint8_t type = TANK_WATER;
         tank_parse_path(path, &type, NULL);
         const int icon_y = COL_Y + COL_H + 6;
         c.icon = lv_img_create(s.bg);
         lv_img_set_src(c.icon, tank_icon(type));
         lv_obj_set_pos(c.icon, c.x + (w - ICON_SIZE) / 2, icon_y);
-        lv_obj_set_style_img_recolor(c.icon, group_color(tank_group(type)), 0);
         lv_obj_set_style_img_recolor_opa(c.icon, LV_OPA_COVER, 0);
         const int name_y = icon_y + ICON_SIZE + 4;
         c.name  = make_centered_label(s.bg, name_font, lv_color_hex(0xCCCCCC), c.x + w / 2,
@@ -642,10 +633,11 @@ void tank_display_update(int n) {
         int px = fill_px(v, COL_H);
         if (px != c.last_fill_px || st != c.last_state) {
             place_fill(c.fill, c.x, COL_Y, c.w, COL_H, px);
-            lv_obj_set_style_bg_color(c.fill, state_color(st, v.group), 0);
+            const lv_color_t col = state_color(s.palette, st, v.group);
+            lv_obj_set_style_bg_color(c.fill, col, 0);
             set_line_y(c.line, c.line_pts, c.x + 4, c.x + c.w - 4, level_y(COL_Y, COL_H, v.warn_pct));
             set_line_y(c.aline, c.aline_pts, c.x + 4, c.x + c.w - 4, level_y(COL_Y, COL_H, v.alarm_pct));
-            lv_obj_set_style_img_recolor(c.icon, v.stale ? COL_STALE : group_color(v.group), 0);
+            lv_obj_set_style_img_recolor(c.icon, col, 0);
             bool badge = st == ST_WARN || st == ST_ALARM;
             if (badge) {
                 lv_label_set_text(lv_obj_get_child(c.badge, 0), badge_text(st, v.warn_high));

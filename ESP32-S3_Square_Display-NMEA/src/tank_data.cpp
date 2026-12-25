@@ -256,6 +256,31 @@ void tank_alarms_set(int screen, const uint8_t levels[TANK_SLOTS]) {
     if (ok) memcpy(g_alarms[screen], v, TANK_SLOTS);
 }
 
+TankPalette tank_palette_get(int screen) {
+    TankPalette palette = tank_default_palette;
+    Preferences p;
+    if (!p.begin(NAMES_NS, true)) return palette;
+    const String key = "c" + String(screen);
+    if (p.isKey(key.c_str())) {
+        TankPalette saved;
+        if (p.getBytes(key.c_str(), saved.rgb, sizeof(saved.rgb)) == sizeof(saved.rgb)) {
+            for (int i = 0; i < TANK_COLOR_COUNT; ++i)
+                if (saved.rgb[i] <= 0xFFFFFF) palette.rgb[i] = saved.rgb[i];
+        }
+    }
+    p.end();
+    return palette;
+}
+
+bool tank_palette_set(int screen, const TankPalette& palette) {
+    Preferences p;
+    if (!p.begin(NAMES_NS, false)) return false;
+    const String key = "c" + String(screen);
+    const bool saved = p.putBytes(key.c_str(), palette.rgb, sizeof(palette.rgb)) == sizeof(palette.rgb);
+    p.end();
+    return saved;
+}
+
 String tank_display_name(int screen, int slot, const char* path) {
     const char* n = tank_name_get(screen, slot);
     if (n[0]) return String(n);

@@ -41,21 +41,24 @@ Each tank is a fluid type and an instance number from PGN 127505; tanks heard
 on the network are listed first with their current level. Only the tanks you
 pick are shown, and the columns get narrower as you add more.
 
-- Columns are grouped by fluid: water (and live well) in blue, then fuel
-  (diesel, gasoline and oil) in yellow, then gray and black water in green.
+- Columns are grouped by fluid: water (and live well), then fuel (diesel,
+  gasoline and oil), then gray and black water. The default colors are blue,
+  yellow and green, respectively.
   Tanks of the same kind keep the order you picked them in.
 - A small icon under each tank shows its fluid (drop, fuel pump, toilet, tap,
-  oil can or fish) in the tank's colour.
-- Each tank has two levels. At the warning level the bar turns orange with a
-  HIGH or LOW badge; at the full or empty level it turns red with FULL or EMPTY.
+  oil can or fish) and always matches that tank's fill color.
+- At the warning level both turn orange by default with a HIGH or LOW badge.
+  At the full or empty level both turn red by default with FULL or EMPTY.
+  Change any of these five colors per Tanks screen in the web settings or in
+  the on-display screen editor under Style.
   Dashed lines inside the tank mark both, white for the warning and red for
-  full or empty.
+  full or empty by default.
 - Blank levels use 65% warning and 85% full for gray and black water, and 40%
   warning and 20% empty for fuel and water.
   "Warn when" Auto follows the fluid type; Full or Low overrides it.
 - Volume shows under each tank when the tank sends its capacity, or when you
   enter one in litres.
-- A tank with no update for 30 seconds shows `--` and a grey fill.
+- A tank with no update for 30 seconds shows `--` and a grey icon.
 - Tap a tank for the detail view: the tank with its volume and a chart of the
   last 24 hours (one sample every 5 minutes, kept in memory until the display
   restarts). Tap again, or wait a minute, to go back.

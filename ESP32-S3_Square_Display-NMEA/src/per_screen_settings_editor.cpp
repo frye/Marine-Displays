@@ -35,7 +35,8 @@ enum class ValueType : uint8_t {
     UInt8,
     Int,
     Float,
-    TankAlarm   // full / empty level, kept outside ScreenConfig (tank_data.h)
+    TankAlarm,  // full / empty level, kept outside ScreenConfig (tank_data.h)
+    TankColor
 };
 
 enum class ActionKind : uint8_t {
@@ -78,6 +79,7 @@ struct ScreenDraft {
     String labels[4];
     String gauge_paths[2];
     uint8_t tank_alarms[TANK_SLOTS];
+    TankPalette tank_palette;
 };
 
 static lv_obj_t *s_editor = nullptr;
@@ -191,6 +193,11 @@ static String read_string(const FieldAction &action) {
         return s_draft.gauge_paths[action.index];
     if (action.type == ValueType::CustomLabel)
         return s_draft.labels[action.index];
+    if (action.type == ValueType::TankColor) {
+        char hex[8];
+        tank_format_color(s_draft.tank_palette.rgb[action.index], hex);
+        return String(hex);
+    }
     const char *source = reinterpret_cast<const char *>(&s_draft.config) + action.offset;
     return String(source);
 }
@@ -254,13 +261,16 @@ static void apply_text(FieldAction &action, const String &value) {
         s_draft.gauge_paths[action.index] = value;
     } else if (action.type == ValueType::CustomLabel) {
         s_draft.labels[action.index] = value;
+    } else if (action.type == ValueType::TankColor) {
+        if (!tank_parse_color(value.c_str(), s_draft.tank_palette.rgb[action.index]))
+            Serial.println("[SCREEN EDITOR] Invalid tank color");
     } else {
         set_string(action.offset, value, string_capacity(action));
     }
 }
 
 static String field_value(const FieldAction &action, int precision = 3) {
-    if (action.type == ValueType::String || action.type == ValueType::GaugePath ||
+    if (action.type == ValueType::String || action.color_picker || action.type == ValueType::GaugePath ||
         action.type == ValueType::CustomLabel)
         return read_string(action);
     if (action.type == ValueType::Float) {
@@ -538,6 +548,16 @@ static std::vector<FieldAction> build_style_fields() {
         add_number_choice(chart, "Bar chart", GRAPH_CHART_BAR);
         add_number_choice(chart, "Scatter plot", GRAPH_CHART_SCATTER);
         add_color("Series 2 color", offsetof(ScreenConfig, graph_color_2), fields);
+    } else if (s_draft.config.display_type == DISPLAY_TYPE_TANKS) {
+        for (int i = 0; i < TANK_COLOR_COUNT; ++i) {
+            add_color(tank_color_labels[i], 0, fields);
+            FieldAction &action = fields.back();
+            action.type = ValueType::TankColor;
+            action.index = i;
+            char hex[8];
+            tank_format_color(tank_default_palette.rgb[i], hex);
+            add_text_choice(action, "Default", hex);
+        }
     }
     return fields;
 }
@@ -743,9 +763,7 @@ static size_t string_capacity(const FieldAction &action) {
 
 static void apply_choice(FieldAction &action, const Choice &choice) {
     if (choice.is_text) {
-        if (action.type == ValueType::GaugePath) s_draft.gauge_paths[action.index] = choice.text;
-        else if (action.type == ValueType::CustomLabel) s_draft.labels[action.index] = choice.text;
-        else set_string(action.offset, choice.text, string_capacity(action));
+        apply_text(action, choice.text);
     } else {
         const bool type_change = action.offset == offsetof(ScreenConfig, display_type);
         const int32_t old_type = type_change ? read_integer(action) : 0;
@@ -889,7 +907,7 @@ static void finish_keyboard(bool save) {
                 lv_textarea_set_placeholder_text(s_textarea, "Use #RRGGBB");
                 return;
             }
-            set_string(action.offset, hex, string_capacity(action));
+            apply_text(action, hex);
         } else {
             apply_text(action, input);
         }
@@ -915,7 +933,7 @@ static void open_keyboard(FieldAction *action) {
     lv_obj_set_style_text_font(s_textarea, &inter_24, 0);
     lv_obj_set_style_bg_color(s_textarea, color(0x0E151D), 0);
     lv_obj_set_style_text_color(s_textarea, color(0xFFFFFF), 0);
-    if (action->type == ValueType::String || action->type == ValueType::GaugePath ||
+    if (action->type == ValueType::String || action->color_picker || action->type == ValueType::GaugePath ||
         action->type == ValueType::CustomLabel) {
         lv_textarea_set_text(s_textarea, read_string(*action).c_str());
     } else {
@@ -958,7 +976,7 @@ static void add_row(FieldAction &action) {
     if (action.kind == ActionKind::Page) value = "Open  >";
     else if (action.kind == ActionKind::DeviceAction) value = "Confirm";
     else if (!action.choices.empty()) {
-        if (action.type == ValueType::String || action.type == ValueType::GaugePath ||
+        if (action.type == ValueType::String || action.color_picker || action.type == ValueType::GaugePath ||
             action.type == ValueType::CustomLabel) {
             value = field_value(action);
         } else {
@@ -1205,7 +1223,14 @@ static void save_and_return() {
             result == ScreenSettingsSave::RecoveryFailed ? "Storage recovery failed" : "Save failed - retry Save");
         return;
     }
-    if (s_draft.config.display_type == DISPLAY_TYPE_TANKS) tank_alarms_set(s_screen, s_draft.tank_alarms);
+    if (s_draft.config.display_type == DISPLAY_TYPE_TANKS) {
+        if (memcmp(s_draft.tank_palette.rgb, s_original.tank_palette.rgb, sizeof(s_draft.tank_palette.rgb)) != 0 &&
+            !tank_palette_set(s_screen, s_draft.tank_palette)) {
+            lv_label_set_text(lv_obj_get_child(s_editor, 0), "Tank colors not saved - retry Save");
+            return;
+        }
+        tank_alarms_set(s_screen, s_draft.tank_alarms);
+    }
     return_to_screen(true);
 }
 
@@ -1287,7 +1312,9 @@ static bool has_unsaved_changes() {
         if (s_draft.labels[i] != s_original.labels[i]) return true;
     for (int i = 0; i < 2; ++i)
         if (s_draft.gauge_paths[i] != s_original.gauge_paths[i]) return true;
-    return memcmp(s_draft.tank_alarms, s_original.tank_alarms, sizeof(s_draft.tank_alarms)) != 0;
+    return memcmp(s_draft.tank_alarms, s_original.tank_alarms, sizeof(s_draft.tank_alarms)) != 0 ||
+           (s_draft.config.display_type == DISPLAY_TYPE_TANKS &&
+            memcmp(s_draft.tank_palette.rgb, s_original.tank_palette.rgb, sizeof(s_draft.tank_palette.rgb)) != 0);
 }
 
 static void cancel_request() {
@@ -1352,6 +1379,7 @@ extern "C" void ui_screen_settings_editor_open(int screen_num) {
         s_original.labels[slot] = s_draft.labels[slot] = get_custom_label(s_screen, slot);
     for (int i = 0; i < TANK_SLOTS; ++i)
         s_original.tank_alarms[i] = s_draft.tank_alarms[i] = tank_alarm_get(s_screen, i);
+    s_original.tank_palette = s_draft.tank_palette = tank_palette_get(s_screen);
     s_tanks_reset = false;
     s_subpage = false;
     s_list_scroll = 0;
