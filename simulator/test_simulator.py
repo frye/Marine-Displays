@@ -113,6 +113,22 @@ class ImageTests(unittest.TestCase):
 
 
 class NetworkTests(unittest.IsolatedAsyncioTestCase):
+    async def test_knob_serves_supplied_card_without_modifying_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "sd.img"
+            card = b"\x7a" * (512 * 1024)
+            path.write_bytes(card)
+            app = server.make_knob_app(image(), 18747, path)
+            async with TestClient(TestServer(app)) as client:
+                headers = {"Host": "127.0.0.1:18747"}
+                response = await client.get("/state/sd.img", headers=headers)
+                self.assertEqual(await response.read(), card)
+                self.assertEqual(response.headers["Cross-Origin-Resource-Policy"], "same-origin")
+            self.assertEqual(path.read_bytes(), card)
+            path.write_bytes(card + b"\x00")
+            with self.assertRaisesRegex(ValueError, "whole 512-byte sectors"):
+                server.make_knob_app(image(), 18747, path)
+
     async def test_websocket_reserves_bridge_during_handshake(self):
         bridge = server.Bridge(argparse.Namespace(port=18745))
         app = server.web.Application()

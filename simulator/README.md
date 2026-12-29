@@ -37,7 +37,11 @@ Open **http://127.0.0.1:18747/**. Tap or drag on the circular display. Use the t
 
 The second ESP32, Bluetooth, audio, physical haptics, and backlight timing are out of scope. See the [Waveshare wiki](https://www.waveshare.com/wiki/ESP32-S3-Knob-Touch-LCD-1.8) for the stock controls, schematic, and hardware demos.
 
-To run firmware read from a knob instead of the stock ZIP, pass `--knob-firmware PATH` to `server.py`. Use an offset-zero ESP32-S3 image with the bootloader, partition table, OTA selection, and application slots, not a standalone app binary. Keep the image outside the repository. Leave device data partitions erased in the simulator copy to avoid importing credentials or personal files.
+To run firmware read from a knob instead of the stock ZIP, pass `--knob-firmware PATH` to `server.py`. Use an offset-zero ESP32-S3 image with the bootloader, partition table, OTA selection, and application slots, not a standalone app binary. To supply the knob's media files, also pass `--knob-sd PATH` with a 512 KiB to 512 MiB FAT image of whole 512-byte sectors. Larger cards need a smaller FAT image populated with their files because the browser loads the whole image into memory. The simulator does not write changes back to the supplied images.
+
+The knob's stock firmware can expose its microSD card over USB through **Reboot to MSC** in its system settings. Use the USB-C orientation that shows the ESP32-S3 Serial/JTAG port. The knob switches modes without a visible USB disconnect, so Windows keeps showing the old serial port instead of the card. After the knob shows USB MSC, run `powershell -ExecutionPolicy Bypass -File simulator\knob-msc.ps1` and approve the administrator prompt. The script restarts only the knob's USB device so Windows detects the card. macOS doesn't need this step.
+
+Keep complete device clones and card images local, for example in the ignored `simulator/.state/knob-device/` folder. A full flash image or SD card copy may contain credentials, settings, and personal files. Don't share it. For a firmware-only copy, leave device data partitions erased.
 
 ## Receive NMEA data
 

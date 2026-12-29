@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parent
 LOG = logging.getLogger("marine-simulator")
 MAX_QUEUE = 256 * 1024
 MAX_TCP_INPUT = 16 * 1024 * 1024
+MAX_KNOB_SD_SIZE = 512 * 1024 * 1024
 UI_PORT = web.AppKey("ui_port", int)
 
 
@@ -354,21 +355,30 @@ def local_app(port, page):
     return app
 
 
-def make_knob_app(image, port):
-    with tempfile.TemporaryDirectory() as directory:
-        sd_path = Path(directory) / "sd.img"
-        create_sd(sd_path)
-        sd_image = sd_path.read_bytes()
+def make_knob_app(image, port, sd_path=None):
+    if sd_path is None:
+        with tempfile.TemporaryDirectory() as directory:
+            blank = Path(directory) / "sd.img"
+            create_sd(blank)
+            sd_image = blank.read_bytes()
+    else:
+        size = sd_path.stat().st_size
+        if not sd_path.is_file() or not 512 * 1024 <= size <= MAX_KNOB_SD_SIZE or size % 512:
+            raise ValueError("Knob SD image must be a file of whole 512-byte sectors, 512 KiB to 512 MiB")
     app = local_app(port, "knob.html")
 
     async def config(request):
         return web.json_response({"profile": "knob"})
 
     async def firmware(request):
-        return web.Response(body=image, content_type="application/octet-stream")
+        return web.Response(body=image, content_type="application/octet-stream",
+                            headers={"Cross-Origin-Resource-Policy": "same-origin"})
 
     async def card(request):
-        return web.Response(body=sd_image, content_type="application/octet-stream")
+        headers = {"Cross-Origin-Resource-Policy": "same-origin"}
+        if sd_path is not None:
+            return web.FileResponse(sd_path, headers=headers)
+        return web.Response(body=sd_image, content_type="application/octet-stream", headers=headers)
 
     app.router.add_get("/api/config", config)
     app.router.add_get("/state/flash.bin", firmware)
@@ -468,6 +478,7 @@ def main():
     source.add_argument("--firmware", type=Path)
     source.add_argument("--knob-stock", type=Path, help="Run the ESP32-S3 image from the Waveshare knob firmware ZIP")
     source.add_argument("--knob-firmware", type=Path, help="Run a local offset-zero ESP32-S3 knob flash image")
+    parser.add_argument("--knob-sd", type=Path, help="Attach a local FAT image to the knob profile")
     parser.add_argument("--reset", action="store_true", help="Explicitly reset simulator settings, not the input binary")
     parser.add_argument("--board", choices=(3, 4), type=int, default=3)
     parser.add_argument("--port", type=int, help="Local UI port (18745 for square, 18747 for knob)")
@@ -487,10 +498,12 @@ def main():
             parser.error(f"{name} must be between 1 and 65535")
     if args.reset and not args.firmware:
         parser.error("--reset requires --firmware")
+    if args.knob_sd and not knob:
+        parser.error("--knob-sd requires --knob-stock or --knob-firmware")
     try:
         if knob:
             load = load_knob_stock if args.knob_stock else load_knob_firmware
-            app = make_knob_app(load(knob), args.port)
+            app = make_knob_app(load(knob), args.port, args.knob_sd)
         else:
             ipaddress.IPv4Address(args.udp_bind)
             app = make_app(args)
