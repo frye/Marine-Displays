@@ -50,7 +50,7 @@ test('short touch delivers separate press and release IRQs and split I2C reads',
   assert.equal(pins.get(9), true);
   at(24);
   assert.equal(pins.get(9), false);
-  assert.deepEqual(read([2], 5), [0, 65, 83, 1, 22]);
+  assert.deepEqual(read([2], 5), [0, 1, 83, 1, 22]);
 });
 
 test('drag reports updated coordinates with the encoding accepted by stock firmware', () => {
