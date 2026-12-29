@@ -37,6 +37,8 @@ Open **http://127.0.0.1:18747/**. Tap or drag on the circular display. Use the t
 
 The second ESP32, Bluetooth, audio, physical haptics, and backlight timing are out of scope. See the [Waveshare wiki](https://www.waveshare.com/wiki/ESP32-S3-Knob-Touch-LCD-1.8) for the stock controls, schematic, and hardware demos.
 
+To run firmware read from a knob instead of the stock ZIP, pass `--knob-firmware PATH` to `server.py`. Use an offset-zero ESP32-S3 image with the bootloader, partition table, OTA selection, and application slots, not a standalone app binary. Keep the image outside the repository. Leave device data partitions erased in the simulator copy to avoid importing credentials or personal files.
+
 ## Receive NMEA data
 
 For a real TCP gateway, start the simulator with:

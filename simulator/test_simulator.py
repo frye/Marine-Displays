@@ -31,6 +31,18 @@ def image():
 
 
 class ImageTests(unittest.TestCase):
+    def test_knob_raw_image_passes_through_and_rejects_app_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "knob.bin"
+            expected = image()
+            path.write_bytes(expected)
+            self.assertEqual(images.load_knob_firmware(path), expected)
+            app = bytearray(expected[0x100000:])
+            struct.pack_into("<H", app, 12, 9)
+            path.write_bytes(app)
+            with self.assertRaisesRegex(ValueError, "nvs and app0"):
+                images.load_knob_firmware(path)
+
     def test_knob_bundle_passes_through_only_the_stock_s3_image(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "stock.zip"

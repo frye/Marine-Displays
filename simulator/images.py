@@ -42,6 +42,13 @@ def partitions(image):
     return result
 
 
+def validate_knob_image(image):
+    if len(image) > FLASH_SIZE:
+        raise ValueError("Knob flash images must not exceed 16 MiB")
+    partitions(image)
+    return image
+
+
 def load_knob_stock(path):
     """Read the S3 half of the official stock bundle without extracting it."""
     try:
@@ -53,8 +60,12 @@ def load_knob_stock(path):
             image = archive.read(candidates[0])
     except zipfile.BadZipFile as error:
         raise ValueError(f"Invalid Waveshare firmware ZIP: {error}") from error
-    partitions(image)
-    return image
+    return validate_knob_image(image)
+
+
+def load_knob_firmware(path):
+    with path.open("rb") as stream:
+        return validate_knob_image(stream.read(FLASH_SIZE + 1))
 
 
 def make_nvs(size, board=3):

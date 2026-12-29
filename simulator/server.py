@@ -11,7 +11,7 @@ from pathlib import Path
 
 from aiohttp import WSMsgType, web
 
-from images import FLASH_SIZE, create_sd, load_knob_stock, partitions, prepare_flash
+from images import FLASH_SIZE, create_sd, load_knob_firmware, load_knob_stock, partitions, prepare_flash
 
 ROOT = Path(__file__).resolve().parent
 LOG = logging.getLogger("marine-simulator")
@@ -354,8 +354,7 @@ def local_app(port, page):
     return app
 
 
-def make_knob_app(stock_path, port):
-    image = load_knob_stock(stock_path)
+def make_knob_app(image, port):
     with tempfile.TemporaryDirectory() as directory:
         sd_path = Path(directory) / "sd.img"
         create_sd(sd_path)
@@ -468,6 +467,7 @@ def main():
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--firmware", type=Path)
     source.add_argument("--knob-stock", type=Path, help="Run the ESP32-S3 image from the Waveshare knob firmware ZIP")
+    source.add_argument("--knob-firmware", type=Path, help="Run a local offset-zero ESP32-S3 knob flash image")
     parser.add_argument("--reset", action="store_true", help="Explicitly reset simulator settings, not the input binary")
     parser.add_argument("--board", choices=(3, 4), type=int, default=3)
     parser.add_argument("--port", type=int, help="Local UI port (18745 for square, 18747 for knob)")
@@ -478,8 +478,9 @@ def main():
     parser.add_argument("--udp-port", type=int, default=10110)
     parser.add_argument("--guest-udp-port", type=int, default=10110)
     args = parser.parse_args()
+    knob = args.knob_stock or args.knob_firmware
     if args.port is None:
-        args.port = 18747 if args.knob_stock else 18745
+        args.port = 18747 if knob else 18745
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
     for name in ("port", "http_port", "gateway_port", "udp_port", "guest_udp_port"):
         if not 1 <= getattr(args, name) <= 65535:
@@ -487,8 +488,9 @@ def main():
     if args.reset and not args.firmware:
         parser.error("--reset requires --firmware")
     try:
-        if args.knob_stock:
-            app = make_knob_app(args.knob_stock, args.port)
+        if knob:
+            load = load_knob_stock if args.knob_stock else load_knob_firmware
+            app = make_knob_app(load(knob), args.port)
         else:
             ipaddress.IPv4Address(args.udp_bind)
             app = make_app(args)
