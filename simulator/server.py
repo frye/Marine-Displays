@@ -6,16 +6,18 @@ import json
 import logging
 import socket
 import struct
+import tempfile
 from pathlib import Path
 
 from aiohttp import WSMsgType, web
 
-from images import FLASH_SIZE, create_sd, partitions, prepare_flash
+from images import FLASH_SIZE, create_sd, load_knob_stock, partitions, prepare_flash
 
 ROOT = Path(__file__).resolve().parent
 LOG = logging.getLogger("marine-simulator")
 MAX_QUEUE = 256 * 1024
 MAX_TCP_INPUT = 16 * 1024 * 1024
+UI_PORT = web.AppKey("ui_port", int)
 
 
 def dns_reply(query, allowed_host):
@@ -328,6 +330,53 @@ def atomic_write(path, data):
     pending.replace(path)
 
 
+@web.middleware
+async def local_only(request, handler):
+    port = request.app[UI_PORT]
+    if request.host not in {f"127.0.0.1:{port}", f"localhost:{port}"}:
+        raise web.HTTPForbidden(text="Invalid local Host header")
+    response = await handler(request)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
+def local_app(port, page):
+    app = web.Application(client_max_size=FLASH_SIZE + 1, middlewares=[local_only])
+    app[UI_PORT] = port
+
+    async def index(request):
+        return web.FileResponse(ROOT / "web" / page)
+
+    app.router.add_get("/", index)
+    app.router.add_static("/runtime", ROOT / ".runtime", show_index=False)
+    app.router.add_static("/web", ROOT / "web", show_index=False)
+    return app
+
+
+def make_knob_app(stock_path, port):
+    image = load_knob_stock(stock_path)
+    with tempfile.TemporaryDirectory() as directory:
+        sd_path = Path(directory) / "sd.img"
+        create_sd(sd_path)
+        sd_image = sd_path.read_bytes()
+    app = local_app(port, "knob.html")
+
+    async def config(request):
+        return web.json_response({"profile": "knob"})
+
+    async def firmware(request):
+        return web.Response(body=image, content_type="application/octet-stream")
+
+    async def card(request):
+        return web.Response(body=sd_image, content_type="application/octet-stream")
+
+    app.router.add_get("/api/config", config)
+    app.router.add_get("/state/flash.bin", firmware)
+    app.router.add_get("/state/sd.img", card)
+    return app
+
+
 def make_app(args):
     state = ROOT / ".state"
     state.mkdir(exist_ok=True)
@@ -342,17 +391,7 @@ def make_app(args):
     if not sd_path.exists():
         create_sd(sd_path)
     bridge = Bridge(args)
-    app = web.Application(client_max_size=FLASH_SIZE + 1)
-
-    @web.middleware
-    async def local_only(request, handler):
-        if request.host not in {f"127.0.0.1:{args.port}", f"localhost:{args.port}"}:
-            raise web.HTTPForbidden(text="Invalid local Host header")
-        response = await handler(request)
-        response.headers["Cache-Control"] = "no-store"
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        return response
-    app.middlewares.append(local_only)
+    app = local_app(args.port, "index.html")
 
     async def config(request):
         return web.json_response({"board": args.board, "httpPort": args.http_port,
@@ -394,9 +433,6 @@ def make_app(args):
         atomic_write(flash_path, data)
         return web.json_response({"applicationSha256": digest})
 
-    async def index(request):
-        return web.FileResponse(ROOT / "web" / "index.html")
-
     async def start(application):
         application["forward"] = await asyncio.start_server(bridge.guest_connection, "127.0.0.1", args.http_port,
                                                             limit=MAX_QUEUE)
@@ -416,15 +452,12 @@ def make_app(args):
             task.cancel()
         await asyncio.gather(*tuple(bridge.tasks), return_exceptions=True)
 
-    app.router.add_get("/", index)
     app.router.add_get("/api/config", config)
     app.router.add_get("/api/status", status)
     app.router.add_get("/bridge", bridge.websocket)
     app.router.add_get("/state/{name}", state_file)
     app.router.add_put("/state/{name}", state_file)
     app.router.add_post("/api/firmware", firmware)
-    app.router.add_static("/runtime", ROOT / ".runtime", show_index=False)
-    app.router.add_static("/web", ROOT / "web", show_index=False)
     app.on_startup.append(start)
     app.on_cleanup.append(cleanup)
     return app
@@ -432,10 +465,12 @@ def make_app(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--firmware", type=Path)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--firmware", type=Path)
+    source.add_argument("--knob-stock", type=Path, help="Run the ESP32-S3 image from the Waveshare knob firmware ZIP")
     parser.add_argument("--reset", action="store_true", help="Explicitly reset simulator settings, not the input binary")
     parser.add_argument("--board", choices=(3, 4), type=int, default=3)
-    parser.add_argument("--port", type=int, default=18745)
+    parser.add_argument("--port", type=int, help="Local UI port (18745 for square, 18747 for knob)")
     parser.add_argument("--http-port", type=int, default=18746)
     parser.add_argument("--gateway-host", default="127.0.0.1", help="Allowed NMEA TCP hostname or IPv4 address")
     parser.add_argument("--gateway-port", type=int, default=10110, help="Allowed NMEA TCP server port")
@@ -443,6 +478,8 @@ def main():
     parser.add_argument("--udp-port", type=int, default=10110)
     parser.add_argument("--guest-udp-port", type=int, default=10110)
     args = parser.parse_args()
+    if args.port is None:
+        args.port = 18747 if args.knob_stock else 18745
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
     for name in ("port", "http_port", "gateway_port", "udp_port", "guest_udp_port"):
         if not 1 <= getattr(args, name) <= 65535:
@@ -450,8 +487,12 @@ def main():
     if args.reset and not args.firmware:
         parser.error("--reset requires --firmware")
     try:
-        ipaddress.IPv4Address(args.udp_bind)
-        web.run_app(make_app(args), host="127.0.0.1", port=args.port, access_log=None)
+        if args.knob_stock:
+            app = make_knob_app(args.knob_stock, args.port)
+        else:
+            ipaddress.IPv4Address(args.udp_bind)
+            app = make_app(args)
+        web.run_app(app, host="127.0.0.1", port=args.port, access_log=None)
     except (ValueError, OSError) as error:
         parser.exit(1, f"Simulator could not start: {error}\n")
 

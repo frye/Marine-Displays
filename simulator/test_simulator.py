@@ -3,6 +3,7 @@ import asyncio
 import struct
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -30,6 +31,21 @@ def image():
 
 
 class ImageTests(unittest.TestCase):
+    def test_knob_bundle_passes_through_only_the_stock_s3_image(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "stock.zip"
+            member = "Waveshare/WX-ESP32S3-KNOB_V1.2.bin"
+            expected = image()
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr("Waveshare/ESP32-KNOB_ESP32_0.bin", b"secondary chip")
+                archive.writestr(member, expected)
+            self.assertEqual(images.load_knob_stock(path), expected)
+            self.assertEqual(list(Path(directory).iterdir()), [path])
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr("Waveshare/ESP32-KNOB_ESP32_0.bin", expected)
+            with self.assertRaisesRegex(ValueError, "WX-ESP32S3"):
+                images.load_knob_stock(path)
+
     def test_seed_only_changes_data_not_application_or_input(self):
         original = image()
         prepared, _ = images.prepare_flash(original)

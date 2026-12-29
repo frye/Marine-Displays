@@ -1,8 +1,47 @@
-// Register-level devices on the Waveshare board; the firmware keeps its drivers.
-export class Board {
-  constructor(emu, proto, version = 3) {
+export class CosimBoard {
+  constructor(emu, proto) {
     this.emu = emu;
     this.Message = proto.esp_cosim.v1.EmulatorMessage;
+    this.protocol = proto.esp_cosim.v1;
+  }
+
+  register(name, claims) {
+    this.emu.cosim_attach(1000);
+    this.send({ register: { protoVersion: this.protocol.ProtoVersion.PROTO_VERSION_CURRENT, name, claims } });
+    this.pumpBus();
+    if (!this.ready) throw new Error('Virtual board registration did not complete');
+  }
+
+  send(message) {
+    this.emu.cosim_push_inbound('board', this.Message.encode(message).finish());
+  }
+
+  pumpBus() {
+    this.emu.cosim_service();
+    for (let frame; (frame = this.emu.cosim_take_outbound()).length;) {
+      const length = new DataView(frame.buffer, frame.byteOffset).getUint16(0, true);
+      const message = this.Message.decode(frame.subarray(2 + length));
+      if (message.registerAck) {
+        if (!message.registerAck.accepted) throw new Error(message.registerAck.rejectReason);
+        this.ready = true;
+      }
+      if (message.busRequest) {
+        const { correlationId, i2c, spi } = message.busRequest;
+        if (i2c) {
+          this.send({ busReply: { correlationId, ack: true, data: this.transact(i2c), op: 1 } });
+        } else if (spi && this.transferSpi) {
+          const data = this.transferSpi(spi);
+          if (spi.rxLen) this.send({ busReply: { correlationId, ack: true, data, op: 2 } });
+        } else throw new Error('Unexpected virtual board bus request');
+      }
+    }
+  }
+}
+
+// Register-level devices on the Waveshare square board; the firmware keeps its drivers.
+export class Board extends CosimBoard {
+  constructor(emu, proto, version = 3) {
+    super(emu, proto);
     this.version = version;
     this.expander = version === 4 ? 0x24 : 0x20;
     this.devices = new Map([this.expander, 0x51, 0x5d, 0x6b].map(address =>
@@ -12,18 +51,10 @@ export class Board {
     this.devices.get(0x6b).bytes[0] = 5;
     this.pressed = false;
     this.x = this.y = 0;
-    this.ready = false;
     this.lastTouch = -1;
-    emu.cosim_attach(1000);
-    this.send({ register: { protoVersion: proto.esp_cosim.v1.ProtoVersion.PROTO_VERSION_CURRENT,
-      name: 'waveshare-board', claims: [...this.devices.keys()].map(addr =>
-        ({ i2c: { addr, sclPin: 7, sdaPin: 15 } })) } });
+    this.register('waveshare-board', [...this.devices.keys()].map(addr =>
+      ({ i2c: { addr, sclPin: 7, sdaPin: 15 } })));
     this.pump();
-    if (!this.ready) throw new Error('Virtual board registration did not complete');
-  }
-
-  send(message) {
-    this.emu.cosim_push_inbound('board', this.Message.encode(message).finish());
   }
 
   get backlight() {
@@ -75,20 +106,7 @@ export class Board {
         bcd((date.getUTCFullYear() - 1970) % 100),
       ], 4);
     }
-    this.emu.cosim_service();
-    for (let frame; (frame = this.emu.cosim_take_outbound()).length;) {
-      const length = new DataView(frame.buffer, frame.byteOffset).getUint16(0, true);
-      const message = this.Message.decode(frame.subarray(2 + length));
-      if (message.registerAck) {
-        if (!message.registerAck.accepted) throw new Error(message.registerAck.rejectReason);
-        this.ready = true;
-      }
-      if (message.busRequest) {
-        const { correlationId, i2c } = message.busRequest;
-        if (!i2c) throw new Error('Unexpected non-I2C request on board');
-        this.send({ busReply: { correlationId, ack: true, data: this.transact(i2c), op: 1 } });
-      }
-    }
+    this.pumpBus();
   }
 }
 

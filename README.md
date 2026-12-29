@@ -16,6 +16,8 @@ Want to change the code? The PlatformIO build instructions are in each display's
 
 **Test the 4" NMEA firmware without a board:** the [local simulator](simulator/README.md) runs its normal firmware binary in a browser or Copilot canvas, with touch, saved settings, SD assets and network NMEA input. No CAN connection is needed.
 
+**Try the 1.8" Waveshare knob display:** the [stock firmware simulator](simulator/README.md#18-inch-knob-stock-firmware) runs the vendor's ESP32-S3 image locally with a round display, touch, and rotary input.
+
 ---
 
 Hi, 
