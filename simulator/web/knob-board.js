@@ -86,7 +86,6 @@ export class KnobBoard extends CosimBoard {
     this.devices.get(TOUCH).bytes[0xa7] = 0xb6;
     this.samples = [];
     this.turns = [];
-    this.pressed = false;
     this.nextSample = this.nextPhase = this.irqUntil = 0;
     for (const pin of [TOUCH_IRQ, ENCODER_A, ENCODER_B]) this.emu.gpio_set_input(pin, true);
   }
@@ -131,9 +130,10 @@ export class KnobBoard extends CosimBoard {
     }
     if (this.samples.length && ms >= this.nextSample) {
       const { pressed, x, y } = this.samples.shift();
-      const event = pressed ? (this.pressed ? 2 : 0) : 1;
+      // The stock driver expects the down encoding for every active sample,
+      // including motion; the contact encoding breaks its coordinate handling.
+      const event = pressed ? 0 : 1;
       this.devices.get(TOUCH).bytes.set([+pressed, (event << 6) | (x >> 8), x & 255, y >> 8, y & 255], 2);
-      this.pressed = pressed;
       this.emu.gpio_set_input(TOUCH_IRQ, false);
       this.irqUntil = ms + 2;
       this.nextSample = ms + 24;

@@ -53,6 +53,16 @@ test('short touch delivers separate press and release IRQs and split I2C reads',
   assert.deepEqual(read([2], 5), [0, 65, 83, 1, 22]);
 });
 
+test('drag reports updated coordinates with the encoding accepted by stock firmware', () => {
+  const { board, at } = inputs();
+  board.touch(true, 180, 350);
+  at(0);
+  board.touch(true, 180, 70);
+  at(24);
+  const sample = board.transact({ addr: 0x15, write: Uint8Array.of(2), readLen: 5 });
+  assert.deepEqual([...sample], [1, 0, 179, 1, 33]);
+});
+
 test('encoder queues both directions as opposing, paced quadrature on the S3 pins', () => {
   const { board, pins, at } = inputs();
   board.turn(1);
