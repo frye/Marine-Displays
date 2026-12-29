@@ -3,6 +3,7 @@ const canvas = $('canvas');
 const knob = canvas.dataset.profile === 'knob';
 const worker = new Worker('/web/worker.js', { type: 'module' });
 let paused = false;
+let loaded = false;
 let pauseWaiter = null;
 let busy = false;
 function error(message) { $('#warning').textContent = message; }
@@ -13,7 +14,8 @@ worker.onmessage = ({ data }) => {
     canvas.style.filter = `brightness(${data.backlight})`;
   }
   if (data.type === 'status') {
-    $('#status').textContent = `Running actual firmware - ${data.seconds.toFixed(1)} s emulated`;
+    const pace = data.speed === null ? '' : `, ${data.speed.toFixed(2)}x real time`;
+    $('#status').textContent = `Running actual firmware - ${data.seconds.toFixed(1)} s emulated${pace}`;
     if (data.traffic) $('#traffic').textContent = `${data.traffic.fromHost} TCP bytes to firmware; ${data.traffic.fromFirmware} bytes from firmware; ${data.traffic.udp} UDP packets; ${data.traffic.accepts} HTTP connections; ${data.traffic.resets} TCP resets`;
   }
   if (data.type === 'log') {
@@ -21,6 +23,7 @@ worker.onmessage = ({ data }) => {
     $('#log').scrollTop = $('#log').scrollHeight;
   }
   if (data.type === 'saved') $('#saved').textContent = `Flash and SD saved locally at ${data.at}`;
+  if (data.type === 'loaded') loaded = true;
   if (data.type === 'loaded' && knob) {
     for (const button of document.querySelectorAll('button')) button.disabled = false;
   }
@@ -115,6 +118,20 @@ canvas.onpointerup = canvas.onpointercancel = canvas.onlostpointercapture = even
 if (knob) {
   $('#turn-left').onclick = () => worker.postMessage({ type: 'turn', direction: -1 });
   $('#turn-right').onclick = () => worker.postMessage({ type: 'turn', direction: 1 });
+  // A forgotten background tab would otherwise keep a CPU core busy emulating.
+  let autoPaused = false;
+  document.addEventListener('visibilitychange', () => action(async () => {
+    if (!loaded) return;
+    if (document.hidden && !paused) {
+      await pauseFirmware();
+      autoPaused = true;
+      $('#status').textContent = 'Paused while the tab is hidden';
+    } else if (!document.hidden && autoPaused) {
+      autoPaused = paused = false;
+      $('#pause').textContent = 'Pause';
+      worker.postMessage({ type: 'resume' });
+    }
+  }));
 }
 try {
   if (!knob) {

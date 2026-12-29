@@ -8,6 +8,8 @@ let emu, board, socket, network;
 let running = false;
 let timer = null;
 let lastFrame = 0;
+let lastSeconds = 0;
+let speed = null;
 let lastSave = 0;
 let saving = null;
 let loaded = false;
@@ -119,8 +121,14 @@ function run() {
     if (now - lastFrame > 200) {
       const rgba = knob ? board.panel.frame() : rgbFrame(emu);
       if (rgba) postMessage({ type: 'frame', rgba, backlight: knob ? 1 : board.backlight }, [rgba.buffer]);
-      post('status', { seconds: emu.cycles() / emu.cycles_per_us() / 1e6, traffic: network?.traffic });
+      const seconds = emu.cycles() / emu.cycles_per_us() / 1e6;
+      if (lastFrame && now > lastFrame && seconds >= lastSeconds) {
+        const sample = (seconds - lastSeconds) * 1000 / (now - lastFrame);
+        speed = speed === null ? sample : speed * 0.9 + sample * 0.1;
+      }
+      post('status', { seconds, speed, traffic: network?.traffic });
       lastFrame = now;
+      lastSeconds = seconds;
     }
     if (!knob && now - lastSave > 3000 && !saving) void save().catch(fail);
     const wait = Math.min(20, emu.throttle_delay_ms(now));
@@ -146,6 +154,7 @@ self.onmessage = async ({ data }) => {
     } else if (data.type === 'resume') {
       if (running) return;
       running = true;
+      lastFrame = 0;
       channel.port2.postMessage(null);
     } else if (data.type === 'reset') {
       if (knob) {

@@ -43,6 +43,12 @@ The knob's stock firmware can expose its microSD card over USB through **Reboot 
 
 Keep complete device clones and card images local, for example in the ignored `simulator/.state/knob-device/` folder. A full flash image or SD card copy may contain credentials, settings, and personal files. Don't share it. For a firmware-only copy, leave device data partitions erased.
 
+### Knob speed
+
+The stock firmware keeps one core busy decoding MJPEG video and drawing LVGL screens, and ESP-EMU interprets every instruction. On an i7-11370H laptop it runs at about 0.2x real time, so the clock and globe appear about 40 seconds after load instead of 6 seconds. The status line shows the current rate. ESP-EMU 1.7.0 and its native Linux build under WSL were not meaningfully faster, and lighter card videos either did not help or kept the clock from drawing.
+
+Close old simulator tabs. A loaded page keeps emulating after the server stops, and each one takes a full CPU core. The knob page pauses itself while its tab is hidden and resumes when you return to it. To measure without a browser, run `node simulator\bench.mjs FLASH [SD] [SECONDS]`.
+
 ## Receive NMEA data
 
 For a real TCP gateway, start the simulator with:

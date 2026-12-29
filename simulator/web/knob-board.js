@@ -8,6 +8,8 @@ const ENCODER_A = 8;
 const ENCODER_B = 7;
 const CW = [1, 0, 2, 3];
 const CCW = [2, 0, 1, 3];
+const LEVEL5 = Uint8ClampedArray.from({ length: 32 }, (_, v) => v * 255 / 31);
+const LEVEL6 = Uint8ClampedArray.from({ length: 64 }, (_, v) => v * 255 / 63);
 
 export class KnobPanel {
   constructor() {
@@ -51,9 +53,9 @@ export class KnobPanel {
       if (this.y > this.rows[1]) break;
       if (this.x < SIZE && this.y < SIZE) {
         const offset = (this.y * SIZE + this.x) * 4;
-        this.rgba[offset] = ((color >> 11) & 31) * 255 / 31;
-        this.rgba[offset + 1] = ((color >> 5) & 63) * 255 / 63;
-        this.rgba[offset + 2] = (color & 31) * 255 / 31;
+        this.rgba[offset] = LEVEL5[color >> 11];
+        this.rgba[offset + 1] = LEVEL6[(color >> 5) & 63];
+        this.rgba[offset + 2] = LEVEL5[color & 31];
         this.dirty = true;
       }
       if (++this.x > this.columns[1]) {
