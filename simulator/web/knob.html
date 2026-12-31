@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Marine display simulator - 1.8-inch knob</title>
+<link rel="stylesheet" href="/web/style.css">
+</head>
+<body>
+<header><h1>Knob display simulator</h1><p>Waveshare ESP32-S3 Knob Touch LCD 1.8 &middot; actual firmware &middot; local only</p></header>
+<main>
+<section class="display">
+  <canvas class="round" data-profile="knob" width="360" height="360" aria-label="Firmware display; tap or drag to swipe"></canvas>
+  <p id="status" role="status">Loading firmware...</p>
+  <div class="buttons">
+    <button id="turn-left" disabled>Turn counterclockwise</button>
+    <button id="turn-right" disabled>Turn clockwise</button>
+    <button id="pause" disabled>Pause</button>
+    <button id="reset" disabled>Reset</button>
+  </div>
+</section>
+<aside>
+  <h2>Controls</h2>
+  <p>Tap or drag across the LCD. Swipe up in one motion from the bottom edge to open the stock menu.
+    In Theme Clock, turn the knob to set the timer and tap the display to start it.</p>
+  <p>The ESP32-S3 runs locally. The secondary ESP32, audio, Bluetooth and network bridging are not simulated.
+    Reloading starts from the original firmware image.</p>
+  <p id="warning" role="alert"></p>
+</aside>
+</main>
+<details open><summary>Firmware console</summary><pre id="log" aria-live="off"></pre></details>
+<script type="module" src="/web/app.js"></script>
+</body>
+</html>

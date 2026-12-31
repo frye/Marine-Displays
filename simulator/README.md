@@ -2,7 +2,7 @@
 
 Runs the **normal ESP32-S3-Touch-LCD-4 NMEA firmware** in a browser, including the Copilot browser canvas. This is ESP32 instruction emulation, not a rewritten dashboard. Display pixels come from the firmware's RGB DMA buffers; pointer input goes through a virtual GT911.
 
-The local Python process bridges TCP and unsolicited UDP to the emulated WiFi network. There is no CAN adapter or physical bus connection.
+The local Python process bridges TCP and unsolicited UDP to the emulated WiFi network. There is no CAN adapter or physical bus connection. For the round knob board, use the [stock firmware profile](#18-inch-knob-stock-firmware).
 
 ## Start on Windows
 
@@ -20,6 +20,34 @@ python .\tools\merge_firmware.py .\ESP32-S3_Square_Display-NMEA waveshare_square
 Open **http://127.0.0.1:18745/** in the Copilot browser canvas or a Chromium browser. Keep the server running; Ctrl+C stops it. Later starts can omit `--firmware` to resume saved flash and SD state.
 
 `prepare.py` downloads ESP-EMU 1.3.0 and verifies its pinned SHA-256 before extracting the runtime into the ignored `.runtime` folder. Firmware is never uploaded to Espressif or another service.
+
+## 1.8-inch knob stock firmware
+
+The Waveshare **ESP32-S3-Knob-Touch-LCD-1.8** uses the same local ESP-EMU runtime and browser controls as the square simulator. The knob profile boots the unmodified stock S3 image, renders the firmware's 360×360 QSPI output, and sends pointer and knob input through the CST816 I2C registers and the encoder GPIOs.
+
+1. Follow the first three commands in [Start on Windows](#start-on-windows) to prepare the Python environment and runtime. No PlatformIO build is needed.
+2. Download the [official Waveshare stock ZIP](https://files.waveshare.com/wiki/ESP32-S3-Knob-Touch-LCD-1.8/ESP32-S3-Knob-Touch-LCD-1.8-BIN.zip) outside this repository. Leave it zipped.
+3. Run this from the repository root, substituting the path to your ZIP:
+
+   ```powershell
+   .\simulator\.venv\Scripts\python.exe .\simulator\server.py --knob-stock "$HOME\Downloads\ESP32-S3-Knob-Touch-LCD-1.8-BIN.zip"
+   ```
+
+Open **http://127.0.0.1:18747/**. Tap or drag on the circular display. Use the two **Turn** buttons for one detent each. The stock clock's timer reacts to knob turns; in that view, tap **1m** or **1h** to choose the increment. First boot can take several seconds. The stock ZIP is read locally, not extracted or modified. Reloading discards in-memory flash changes and the blank virtual SD card. This profile starts no NMEA or HTTP bridge and can run alongside the square profile; `--port` changes its UI port.
+
+The second ESP32, Bluetooth, audio, physical haptics, and backlight timing are out of scope. See the [Waveshare wiki](https://www.waveshare.com/wiki/ESP32-S3-Knob-Touch-LCD-1.8) for the stock controls, schematic, and hardware demos.
+
+To run firmware read from a knob instead of the stock ZIP, pass `--knob-firmware PATH` to `server.py`. Use an offset-zero ESP32-S3 image with the bootloader, partition table, OTA selection, and application slots, not a standalone app binary. To supply the knob's media files, also pass `--knob-sd PATH` with a 512 KiB to 512 MiB FAT image of whole 512-byte sectors. Larger cards need a smaller FAT image populated with their files because the browser loads the whole image into memory. The simulator does not write changes back to the supplied images.
+
+The knob's stock firmware can expose its microSD card over USB through **Reboot to MSC** in its system settings. Use the USB-C orientation that shows the ESP32-S3 Serial/JTAG port. The knob switches modes without a visible USB disconnect, so Windows keeps showing the old serial port instead of the card. After the knob shows USB MSC, run `powershell -ExecutionPolicy Bypass -File simulator\knob-msc.ps1` and approve the administrator prompt. The script restarts only the knob's USB device so Windows detects the card. macOS doesn't need this step.
+
+Keep complete device clones and card images local, for example in the ignored `simulator/.state/knob-device/` folder. A full flash image or SD card copy may contain credentials, settings, and personal files. Don't share it. For a firmware-only copy, leave device data partitions erased.
+
+### Knob speed
+
+The stock firmware keeps one core busy decoding MJPEG video and drawing LVGL screens, and ESP-EMU interprets every instruction. On an i7-11370H laptop it runs at about 0.2x real time, so the clock and globe appear about 40 seconds after load instead of 6 seconds. The status line shows the current rate. ESP-EMU 1.7.0 in the browser was no faster than 1.3.0, and lighter card videos either did not help or kept the clock from drawing. A native Linux build under WSL hasn't been compared fairly yet: its test run hit touch and calibration errors before timing out, so it gave no usable speed measurement.
+
+Close old simulator tabs. A loaded page keeps emulating after the server stops, and each one takes a full CPU core. The knob page pauses itself while its tab is hidden and resumes when you return to it. To measure without a browser, run `node simulator\bench.mjs FLASH [SD] [SECONDS]`.
 
 ## Receive NMEA data
 
@@ -89,7 +117,7 @@ Run the focused checks from the repository root:
 
 ```powershell
 .\simulator\.venv\Scripts\python.exe -m unittest discover -s .\simulator -p "test_*.py" -v
-node --test .\simulator\test_board.mjs
+node --test .\simulator\test_board.mjs .\simulator\test_knob.mjs
 ```
 
 Runtime API references: [ESP-EMU browser/network APIs](https://github.com/espressif/esp-emulator/blob/v1.3.0/docs/guides/BROWSER.md), [virtual peripheral protocol](https://github.com/espressif/esp-emulator/blob/v1.3.0/proto/esp_cosim.proto), [supported hardware](https://github.com/espressif/esp-emulator/blob/v1.3.0/docs/guides/FEATURES.md). Dependencies retain their own licenses; see [third-party notices](../THIRD-PARTY-NOTICES.md).

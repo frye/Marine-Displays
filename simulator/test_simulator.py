@@ -3,6 +3,7 @@ import asyncio
 import struct
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -30,6 +31,33 @@ def image():
 
 
 class ImageTests(unittest.TestCase):
+    def test_knob_raw_image_passes_through_and_rejects_app_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "knob.bin"
+            expected = image()
+            path.write_bytes(expected)
+            self.assertEqual(images.load_knob_firmware(path), expected)
+            app = bytearray(expected[0x100000:])
+            struct.pack_into("<H", app, 12, 9)
+            path.write_bytes(app)
+            with self.assertRaisesRegex(ValueError, "nvs and app0"):
+                images.load_knob_firmware(path)
+
+    def test_knob_bundle_passes_through_only_the_stock_s3_image(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "stock.zip"
+            member = "Waveshare/WX-ESP32S3-KNOB_V1.2.bin"
+            expected = image()
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr("Waveshare/ESP32-KNOB_ESP32_0.bin", b"secondary chip")
+                archive.writestr(member, expected)
+            self.assertEqual(images.load_knob_stock(path), expected)
+            self.assertEqual(list(Path(directory).iterdir()), [path])
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr("Waveshare/ESP32-KNOB_ESP32_0.bin", expected)
+            with self.assertRaisesRegex(ValueError, "WX-ESP32S3"):
+                images.load_knob_stock(path)
+
     def test_seed_only_changes_data_not_application_or_input(self):
         original = image()
         prepared, _ = images.prepare_flash(original)
@@ -85,6 +113,22 @@ class ImageTests(unittest.TestCase):
 
 
 class NetworkTests(unittest.IsolatedAsyncioTestCase):
+    async def test_knob_serves_supplied_card_without_modifying_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "sd.img"
+            card = b"\x7a" * (512 * 1024)
+            path.write_bytes(card)
+            app = server.make_knob_app(image(), 18747, path)
+            async with TestClient(TestServer(app)) as client:
+                headers = {"Host": "127.0.0.1:18747"}
+                response = await client.get("/state/sd.img", headers=headers)
+                self.assertEqual(await response.read(), card)
+                self.assertEqual(response.headers["Cross-Origin-Resource-Policy"], "same-origin")
+            self.assertEqual(path.read_bytes(), card)
+            path.write_bytes(card + b"\x00")
+            with self.assertRaisesRegex(ValueError, "whole 512-byte sectors"):
+                server.make_knob_app(image(), 18747, path)
+
     async def test_websocket_reserves_bridge_during_handshake(self):
         bridge = server.Bridge(argparse.Namespace(port=18745))
         app = server.web.Application()

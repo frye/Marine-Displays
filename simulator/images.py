@@ -2,6 +2,7 @@ import csv
 import hashlib
 import struct
 import tempfile
+import zipfile
 from pathlib import Path
 
 FLASH_SIZE = 16 * 1024 * 1024
@@ -31,7 +32,7 @@ def partitions(image):
             raise ValueError(f"Duplicate or overlapping partition: {name}")
         result[name] = (kind, subtype, start, size)
     if "nvs" not in result or "app0" not in result:
-        raise ValueError("Image must have the NMEA firmware's nvs and app0 partitions")
+        raise ValueError("Image must have nvs and app0 partitions")
     kind, subtype, start, size = result["nvs"]
     if (kind, subtype) != (1, 2) or start % 4096 or size % 4096 or size < 0x3000:
         raise ValueError("Invalid NVS partition type, alignment or size")
@@ -39,6 +40,32 @@ def partitions(image):
     if app[0] != 0 or app[2] >= len(image) or image[app[2]] != 0xE9:
         raise ValueError("Image does not contain its app0 application")
     return result
+
+
+def validate_knob_image(image):
+    if len(image) > FLASH_SIZE:
+        raise ValueError("Knob flash images must not exceed 16 MiB")
+    partitions(image)
+    return image
+
+
+def load_knob_stock(path):
+    """Read the S3 half of the official stock bundle without extracting it."""
+    try:
+        with zipfile.ZipFile(path) as archive:
+            candidates = [entry for entry in archive.infolist()
+                          if Path(entry.filename).name == "WX-ESP32S3-KNOB_V1.2.bin"]
+            if len(candidates) != 1 or candidates[0].file_size > FLASH_SIZE:
+                raise ValueError("Expected one WX-ESP32S3-KNOB_V1.2.bin in the Waveshare ZIP")
+            image = archive.read(candidates[0])
+    except zipfile.BadZipFile as error:
+        raise ValueError(f"Invalid Waveshare firmware ZIP: {error}") from error
+    return validate_knob_image(image)
+
+
+def load_knob_firmware(path):
+    with path.open("rb") as stream:
+        return validate_knob_image(stream.read(FLASH_SIZE + 1))
 
 
 def make_nvs(size, board=3):
